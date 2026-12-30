@@ -237,6 +237,8 @@ mod phase2a1_bench;
 mod phase2a2_b0_runner;
 #[cfg(all(test, feature = "test-utils"))]
 mod phase2a3_b1_runner;
+#[cfg(all(test, feature = "test-utils"))]
+mod phase2a3_stage2_runner;
 mod shard_sync;
 mod start_epoch_change_finisher;
 mod storage;
