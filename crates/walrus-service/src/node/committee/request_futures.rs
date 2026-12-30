@@ -60,7 +60,7 @@ use super::{
 };
 use crate::node::{
     metrics::CommitteeServiceMetricSet,
-    recovery_trace::{self, RecoveryTraceEvent},
+    recovery_trace::{self, CandidateNodeInfo, RecoveryTraceEvent},
 };
 
 pub(super) struct GetAndVerifyMetadata<'a, T> {
@@ -454,6 +454,7 @@ where
         &mut self,
         tracker: SymbolTracker,
     ) -> Option<Result<Sliver, InconsistencyProofEnum>> {
+        let select_ts_us = recovery_trace::now_us();
         let n_symbols_required = tracker.symbols_required_to_decode_count;
         let collected_count = tracker.collected.len();
         let collected_orig_count = tracker
@@ -485,6 +486,7 @@ where
             self.decode_sliver_by_axis::<Primary>(
                 selected,
                 n_symbols_required,
+                select_ts_us,
                 collected_count,
                 collected_orig_count,
                 selected_orig_count,
@@ -503,6 +505,7 @@ where
             self.decode_sliver_by_axis::<Secondary>(
                 selected,
                 n_symbols_required,
+                select_ts_us,
                 collected_count,
                 collected_orig_count,
                 selected_orig_count,
@@ -526,6 +529,7 @@ where
         &self,
         verified_recovery_symbols: Vec<RecoverySymbolData<A, MerkleProof>>,
         n_symbols_required: usize,
+        select_ts_us: u64,
         collected_count: usize,
         collected_orig_count: usize,
         selected_orig_count: usize,
@@ -620,10 +624,12 @@ where
                 target_type: target_type_label,
                 target_index: index.get(),
                 n_symbols_required,
+                select_ts_us,
                 collected_count,
                 collected_orig_count,
                 selected_count,
                 selected_orig_count,
+                missing_orig_count: n_symbols_required.saturating_sub(selected_orig_count),
                 had_all_orig_available: collected_orig_count >= n_symbols_required,
                 used_all_orig: selected_orig_count >= n_symbols_required,
                 t_decode_us,
@@ -674,8 +680,20 @@ struct CollectRecoverySymbols<'a, T> {
     committee: Weak<Committee>,
     shared: &'a NodeCommitteeServiceInner<T>,
     upcoming_nodes: RemainingShards,
+    dispatch_rank: usize,
     pending_requests: FuturesUnordered<
-        BoxFuture<'a, (usize, usize, u64, &'static str, Option<Vec<GeneralRecoverySymbol>>)>,
+        BoxFuture<
+            'a,
+            (
+                usize,
+                usize,
+                usize,
+                u64,
+                u64,
+                &'static str,
+                Option<Vec<GeneralRecoverySymbol>>,
+            ),
+        >,
     >,
     stats: &'a mut RecoverSliverStats,
 }
@@ -693,7 +711,64 @@ impl<'a, T: NodeService> CollectRecoverySymbols<'a, T> {
 
         let upcoming_nodes = if let Some(committee) = committee.upgrade() {
             let mut rng_guard = shared.rng.lock().expect("mutex should not be poisoned");
-            RemainingShards::new(&committee, &mut rng_guard)
+            let rem = RemainingShards::new(&committee, &mut rng_guard);
+            if recovery_trace::is_enabled() {
+                let n_shards = metadata.n_shards();
+                let n_req = tracker.symbols_required_to_decode_count;
+                let target_type = tracker.target_sliver_type;
+                let candidates: Vec<CandidateNodeInfo> = rem
+                    .upcoming_nodes
+                    .iter()
+                    .enumerate()
+                    .map(|(rank, &ni)| {
+                        let node_info = &committee.members()[usize::from(ni)];
+                        let shard_ids: Vec<u16> =
+                            node_info.shard_ids.iter().map(|s| s.0).collect();
+                        let source_sliver_indices: Vec<u16> = node_info
+                            .shard_ids
+                            .iter()
+                            .map(|sid| {
+                                let pair = sid.to_pair_index(n_shards, metadata.blob_id());
+                                if target_type == SliverType::Primary {
+                                    pair.to_sliver_index::<Secondary>(n_shards).get()
+                                } else {
+                                    pair.to_sliver_index::<Primary>(n_shards).get()
+                                }
+                            })
+                            .collect();
+                        let n_orig = source_sliver_indices
+                            .iter()
+                            .filter(|&&idx| usize::from(idx) < n_req)
+                            .count();
+                        let n_parity = source_sliver_indices.len() - n_orig;
+                        CandidateNodeInfo {
+                            rank,
+                            node_index: usize::from(ni),
+                            shard_ids,
+                            source_sliver_indices,
+                            n_orig,
+                            n_parity,
+                        }
+                    })
+                    .collect();
+                recovery_trace::emit(
+                    None,
+                    None,
+                    Some(metadata.blob_id().to_string()),
+                    None,
+                    RecoveryTraceEvent::RecoveryCandidateOrder {
+                        target_type: if target_type.is_primary() {
+                            "primary"
+                        } else {
+                            "secondary"
+                        },
+                        target_index: tracker.target_index.get(),
+                        n_symbols_required: n_req,
+                        candidates,
+                    },
+                );
+            }
+            rem
         } else {
             // The committee has been dropped, so there are no nodes to query,
             // this will likely be followed by a refresh of the committee.
@@ -707,6 +782,7 @@ impl<'a, T: NodeService> CollectRecoverySymbols<'a, T> {
             shared,
             tracker,
             upcoming_nodes,
+            dispatch_rank: 0,
             stats,
         }
     }
@@ -714,23 +790,49 @@ impl<'a, T: NodeService> CollectRecoverySymbols<'a, T> {
     async fn run(mut self) -> Result<usize, usize> {
         self.refill_pending_requests();
 
-        while let Some((node_index, symbol_count, elapsed_us, status, maybe_symbols)) =
-            self.pending_requests.next().await
+        while let Some((
+            request_rank,
+            node_index,
+            symbol_count,
+            send_ts_us,
+            elapsed_us,
+            status,
+            maybe_symbols,
+        )) = self.pending_requests.next().await
         {
+            let recv_ts_us = recovery_trace::now_us();
             self.tracker.decrease_pending(symbol_count);
 
             if recovery_trace::is_enabled() {
-                let (returned_count, returned_symbol_ids_order, returned_bytes_est) =
-                    match &maybe_symbols {
-                        Some(syms) => (
+                let n_req = self.tracker.symbols_required_to_decode_count;
+                let (
+                    returned_count,
+                    returned_orig_count,
+                    returned_source_indices,
+                    returned_symbol_ids_order,
+                    returned_bytes_est,
+                ) = match &maybe_symbols {
+                    Some(syms) => {
+                        let src_indices: Vec<u16> = syms
+                            .iter()
+                            .map(|s| self.tracker.symbol_id_to_key(s.id()).get())
+                            .collect();
+                        let orig_cnt = src_indices
+                            .iter()
+                            .filter(|&&idx| usize::from(idx) < n_req)
+                            .count();
+                        (
                             syms.len(),
+                            orig_cnt,
+                            src_indices,
                             syms.iter().map(|s| s.id().to_string()).collect(),
                             syms.iter()
                                 .map(|s| bcs::serialized_size(s).unwrap_or(0))
                                 .sum(),
-                        ),
-                        None => (0, Vec::new(), 0),
-                    };
+                        )
+                    }
+                    None => (0, 0, Vec::new(), Vec::new(), 0),
+                };
                 recovery_trace::emit(
                     None,
                     None,
@@ -743,10 +845,16 @@ impl<'a, T: NodeService> CollectRecoverySymbols<'a, T> {
                             "secondary"
                         },
                         target_index: self.target_index().get(),
+                        request_rank,
                         node_index,
                         requested_count: symbol_count,
                         returned_count,
+                        returned_orig_count,
+                        returned_source_indices,
+                        is_reissue: self.stats.total_backoffs > 0,
                         status,
+                        send_ts_us,
+                        recv_ts_us,
                         rpc_fetch_us: 0,
                         verify_symbols_us: 0,
                         elapsed_us,
@@ -855,6 +963,23 @@ impl<'a, T: NodeService> CollectRecoverySymbols<'a, T> {
                 continue;
             };
 
+            let n_req_trace = self.tracker.symbols_required_to_decode_count;
+            let source_sliver_indices: Vec<u16> = if recovery_trace::is_enabled() {
+                symbols_to_request
+                    .iter()
+                    .map(|sid| self.tracker.symbol_id_to_key(*sid).get())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let n_orig_requested = source_sliver_indices
+                .iter()
+                .filter(|&&idx| usize::from(idx) < n_req_trace)
+                .count();
+            let is_target_source_on_helper = usize::from(self.target_index().get())
+                < self.shared.encoding_config.n_shards().get() as usize
+                && n_orig_requested > 0;
+
             let filter = if symbols_to_request.len() == node_info.shard_ids.len() {
                 RecoverySymbolsFilter::recovers(self.target_index(), self.target_sliver_type())
             } else {
@@ -870,6 +995,9 @@ impl<'a, T: NodeService> CollectRecoverySymbols<'a, T> {
             };
 
             let req_start = std::time::Instant::now();
+            let send_ts_us = recovery_trace::now_us();
+            let request_rank = self.dispatch_rank;
+            self.dispatch_rank += 1;
             let node_pk_short = node_info.public_key.to_string();
             let shard_ids_u16: Vec<u16> = shard_ids.iter().map(|s| s.0).collect();
 
@@ -885,8 +1013,10 @@ impl<'a, T: NodeService> CollectRecoverySymbols<'a, T> {
                     Err(_) => "timeout",
                 };
                 (
+                    request_rank,
                     node_index,
                     symbols_count,
+                    send_ts_us,
                     elapsed_us,
                     status,
                     log_and_discard_timeout_or_error(res),
@@ -909,10 +1039,16 @@ impl<'a, T: NodeService> CollectRecoverySymbols<'a, T> {
                         "secondary"
                     },
                     target_index: self.target_index().get(),
+                    request_rank,
                     node_index,
                     node_pk_short,
                     shard_ids: shard_ids_u16,
+                    source_sliver_indices,
+                    n_orig_requested,
+                    is_target_source_on_helper,
                     requested_count: symbols_count,
+                    send_ts_us,
+                    backoff_num: self.stats.total_backoffs as u64,
                     in_flight_symbols: self.tracker.symbols_in_progress_count,
                 },
             );

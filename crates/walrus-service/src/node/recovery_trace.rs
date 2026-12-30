@@ -155,10 +155,42 @@ pub(crate) fn emit<T: Serialize>(
     }
 }
 
+/// Metadata describing one candidate helper node in `RemainingShards` order.
+#[derive(Debug, Serialize)]
+pub(crate) struct CandidateNodeInfo {
+    /// Position in the B0 `RemainingShards` weighted-random queue.
+    pub rank: usize,
+    /// Committee member index.
+    pub node_index: usize,
+    /// Shard indices held by this candidate node.
+    pub shard_ids: Vec<u16>,
+    /// Orthogonal source sliver indices corresponding to those shards.
+    pub source_sliver_indices: Vec<u16>,
+    /// Number of original (systematic) source symbols held by this candidate.
+    pub n_orig: usize,
+    /// Number of parity source symbols held by this candidate.
+    pub n_parity: usize,
+}
+
 /// Strongly-typed recovery trace events covering all four component points and both entry paths.
 #[derive(Debug, Serialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub(crate) enum RecoveryTraceEvent {
+    /// Phase 2A-2: receiver task start event used to correlate targets to receivers.
+    ReceiverTaskStart {
+        receiver_id: String,
+        target_pair_index: u16,
+        target_sliver_index: u16,
+        axis: &'static str,
+        enqueue_order: &'static str,
+    },
+    /// Phase 2A-2: exact B0 candidate queue order emitted at `CollectRecoverySymbols::new`.
+    RecoveryCandidateOrder {
+        target_type: &'static str,
+        target_index: u16,
+        n_symbols_required: usize,
+        candidates: Vec<CandidateNodeInfo>,
+    },
     /// Helper-side `RecoverySymbolService` completed a single request.
     HelperSymbolServed {
         source_axis: &'static str,
@@ -208,20 +240,32 @@ pub(crate) enum RecoveryTraceEvent {
     SymbolRequestSent {
         target_type: &'static str,
         target_index: u16,
+        request_rank: usize,
         node_index: usize,
         node_pk_short: String,
         shard_ids: Vec<u16>,
+        source_sliver_indices: Vec<u16>,
+        n_orig_requested: usize,
+        is_target_source_on_helper: bool,
         requested_count: usize,
+        send_ts_us: u64,
+        backoff_num: u64,
         in_flight_symbols: usize,
     },
     /// One `ListVerifiedRecoverySymbols` request finished (ok, error, or timeout).
     SymbolRequestComplete {
         target_type: &'static str,
         target_index: u16,
+        request_rank: usize,
         node_index: usize,
         requested_count: usize,
         returned_count: usize,
+        returned_orig_count: usize,
+        returned_source_indices: Vec<u16>,
+        is_reissue: bool,
         status: &'static str,
+        send_ts_us: u64,
+        recv_ts_us: u64,
         rpc_fetch_us: u64,
         verify_symbols_us: u64,
         elapsed_us: u64,
@@ -261,10 +305,12 @@ pub(crate) enum RecoveryTraceEvent {
         target_type: &'static str,
         target_index: u16,
         n_symbols_required: usize,
+        select_ts_us: u64,
         collected_count: usize,
         collected_orig_count: usize,
         selected_count: usize,
         selected_orig_count: usize,
+        missing_orig_count: usize,
         had_all_orig_available: bool,
         used_all_orig: bool,
         t_decode_us: u64,

@@ -233,6 +233,8 @@ mod recovery_symbol_service;
 pub(crate) mod recovery_trace;
 #[cfg(all(test, feature = "test-utils"))]
 mod phase2a1_bench;
+#[cfg(all(test, feature = "test-utils"))]
+mod phase2a2_b0_runner;
 mod shard_sync;
 mod start_epoch_change_finisher;
 mod storage;
