@@ -239,6 +239,8 @@ mod phase2a2_b0_runner;
 mod phase2a3_b1_runner;
 #[cfg(all(test, feature = "test-utils"))]
 mod phase2a3_stage2_runner;
+#[cfg(all(test, feature = "test-utils"))]
+mod phase2a3_realnode_pilot;
 mod shard_sync;
 mod start_epoch_change_finisher;
 mod storage;
@@ -872,21 +874,32 @@ impl StorageNode {
             node_capability: node_capability.id,
             blob_retirement_notifier: Arc::new(BlobRetirementNotifier::new(metrics.clone())),
             registration_notifier: Arc::new(RegistrationNotifier::new()),
-            symbol_service: RecoverySymbolService::new(
-                config.blob_recovery.max_proof_cache_elements,
-                encoding_config.clone(),
-                recovery_pool,
-                registry,
-            )
-            .with_helper_node_id(
-                config
-                    .protocol_key_pair
-                    .get()
-                    .expect("protocol key pair must already be loaded")
-                    .as_ref()
-                    .public()
-                    .to_string(),
-            ),
+            symbol_service: {
+                let svc = RecoverySymbolService::new(
+                    config.blob_recovery.max_proof_cache_elements,
+                    encoding_config.clone(),
+                    recovery_pool,
+                    registry,
+                )
+                .with_helper_node_id(
+                    config
+                        .protocol_key_pair
+                        .get()
+                        .expect("protocol key pair must already be loaded")
+                        .as_ref()
+                        .public()
+                        .to_string(),
+                );
+                #[cfg(any(test, feature = "test-utils"))]
+                let svc = {
+                    static NEXT_REALNODE_KEY: std::sync::atomic::AtomicUsize =
+                        std::sync::atomic::AtomicUsize::new(0);
+                    let key =
+                        NEXT_REALNODE_KEY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    svc.maybe_apply_real_node_reuse_init(key)
+                };
+                svc
+            },
             thread_pool,
             encoding_config,
             registry: registry.clone(),
@@ -2008,6 +2021,13 @@ impl StorageNode {
 }
 
 impl StorageNodeInner {
+    /// Returns a reference to this node's `RecoverySymbolService` for test-only pilots.
+    #[cfg(any(test, feature = "test-utils"))]
+    #[allow(dead_code)]
+    pub(crate) fn symbol_service(&self) -> &RecoverySymbolService {
+        &self.symbol_service
+    }
+
     /// Computes a deferral duration from the configured policy and a given unencoded size.
     pub fn deferral_for_unencoded_size(&self, size_bytes: u64) -> Option<std::time::Duration> {
         self.live_upload_deferral_config

@@ -7,7 +7,7 @@ use std::{
     sync::{
         Arc,
         Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU8, AtomicU64, Ordering},
     },
     task::{self, Context, Poll},
     time::Duration,
@@ -109,6 +109,43 @@ pub(crate) enum RecoveryComputeReuseMode {
     },
 }
 
+/// Test-only atomic switch values for real-node (`TestCluster`) paired pilots.
+#[cfg(any(test, feature = "test-utils"))]
+pub(crate) const SWITCH_MODE_B0: u8 = 0;
+/// Test-only atomic switch value selecting `B1.1c` (lean pre-pool coalescing + early permit release).
+#[cfg(any(test, feature = "test-utils"))]
+pub(crate) const SWITCH_MODE_B1_1C: u8 = 1;
+/// Test-only atomic switch value selecting `B1.2` (fixed-TTL expanded-symbol cache).
+#[cfg(any(test, feature = "test-utils"))]
+pub(crate) const SWITCH_MODE_B1_2_TTL500: u8 = 2;
+
+/// Shared test-only configuration applied when real `StorageNodeInner` instances initialize.
+#[cfg(any(test, feature = "test-utils"))]
+#[derive(Debug, Clone)]
+pub(crate) struct RealNodeReuseInit {
+    /// Atomic selector (`SWITCH_MODE_B0`, `SWITCH_MODE_B1_1C`, or `SWITCH_MODE_B1_2_TTL500`).
+    pub active_mode: Arc<AtomicU8>,
+    /// Per-node `expanded_cache` max bytes for `B1.2`.
+    pub expanded_max_bytes: u64,
+    /// Per-node `expanded_cache` fixed TTL (ms) for `B1.2`.
+    pub expanded_ttl_ms: u64,
+    /// Shared telemetry aggregator across all nodes in the pilot cluster.
+    pub global_telemetry: Arc<GlobalRuntimeTelemetry>,
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+static REAL_NODE_REUSE_INIT: Mutex<Option<RealNodeReuseInit>> = Mutex::new(None);
+
+/// Installs (or clears) the test-only `RealNodeReuseInit` hook for subsequent `StorageNode` builds.
+#[cfg(any(test, feature = "test-utils"))]
+#[allow(dead_code)]
+pub(crate) fn install_real_node_reuse_init_for_test(init: Option<RealNodeReuseInit>) {
+    let mut g = REAL_NODE_REUSE_INIT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    *g = init;
+}
+
 /// Shared global memory, queue-wait, and worker-activity telemetry across all helpers in a run.
 #[derive(Debug, Default)]
 pub(crate) struct GlobalRuntimeTelemetry {
@@ -145,8 +182,12 @@ pub(crate) struct GlobalRuntimeTelemetry {
     pub active_workers_samples_sum: AtomicU64,
     /// Number of sampled active-worker observations.
     pub active_workers_samples_cnt: AtomicU64,
-    /// Recorded Rayon queue wait durations (microseconds).
+    /// Recorded Rayon queue wait durations (microseconds) across all origins.
     queue_wait_us_samples: Mutex<Vec<u64>>,
+    /// Recorded Rayon queue wait durations strictly for `"recovery"` requests.
+    rec_queue_wait_us_samples: Mutex<Vec<u64>>,
+    /// Recorded Rayon queue wait durations strictly for `"foreground"` requests.
+    fg_queue_wait_us_samples: Mutex<Vec<u64>>,
 }
 
 impl GlobalRuntimeTelemetry {
@@ -177,6 +218,14 @@ impl GlobalRuntimeTelemetry {
         self.active_workers_samples_sum.store(0, Ordering::Relaxed);
         self.active_workers_samples_cnt.store(0, Ordering::Relaxed);
         self.queue_wait_us_samples
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.rec_queue_wait_us_samples
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.fg_queue_wait_us_samples
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
@@ -253,10 +302,45 @@ impl GlobalRuntimeTelemetry {
         );
     }
 
-    fn record_queue_wait_us(&self, wait_us: u64) {
+    fn record_queue_wait_us(&self, wait_us: u64, origin: &'static str) {
         if let Ok(mut g) = self.queue_wait_us_samples.lock() {
             g.push(wait_us);
         }
+        if origin == "foreground" {
+            if let Ok(mut g) = self.fg_queue_wait_us_samples.lock() {
+                g.push(wait_us);
+            }
+        } else if let Ok(mut g) = self.rec_queue_wait_us_samples.lock() {
+            g.push(wait_us);
+        }
+    }
+
+    /// Returns `(p50_us, p99_us)` of recorded Rayon queue wait durations for a specific origin.
+    #[allow(dead_code)]
+    pub(crate) fn queue_wait_percentiles_for_origin_us(&self, origin: &str) -> (f64, f64) {
+        let mut s = if origin == "foreground" {
+            self.fg_queue_wait_us_samples
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        } else {
+            self.rec_queue_wait_us_samples
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        };
+        if s.is_empty() {
+            return (0.0, 0.0);
+        }
+        s.sort_unstable();
+        let n = s.len();
+        let p50 = s[((n as f64 * 0.50).ceil() as usize)
+            .saturating_sub(1)
+            .min(n - 1)] as f64;
+        let p99 = s[((n as f64 * 0.99).ceil() as usize)
+            .saturating_sub(1)
+            .min(n - 1)] as f64;
+        (p50, p99)
     }
 
     /// Returns `(p50_us, p99_us)` of recorded Rayon queue wait durations.
@@ -329,10 +413,21 @@ struct ActiveWorkerGuard<'a> {
 }
 
 impl<'a> ActiveWorkerGuard<'a> {
-    fn enter(telemetry: Option<&'a GlobalRuntimeTelemetry>, submit_at: std::time::Instant) -> Self {
+    fn enter(
+        telemetry: Option<&'a GlobalRuntimeTelemetry>,
+        submit_at: std::time::Instant,
+    ) -> Self {
+        Self::enter_with_origin(telemetry, submit_at, "recovery")
+    }
+
+    fn enter_with_origin(
+        telemetry: Option<&'a GlobalRuntimeTelemetry>,
+        submit_at: std::time::Instant,
+        origin: &'static str,
+    ) -> Self {
         if let Some(t) = telemetry {
             let wait_us = submit_at.elapsed().as_micros() as u64;
-            t.record_queue_wait_us(wait_us);
+            t.record_queue_wait_us(wait_us, origin);
             let live = t.active_workers_live.fetch_add(1, Ordering::Relaxed) + 1;
             t.active_workers_peak.fetch_max(live, Ordering::Relaxed);
             t.active_workers_samples_sum
@@ -579,6 +674,8 @@ pub(crate) struct RecoverySymbolService {
     reuse_stats: Arc<ComputeReuseStats>,
     global_telemetry: Option<Arc<GlobalRuntimeTelemetry>>,
     helper_telemetry_key: usize,
+    #[cfg(any(test, feature = "test-utils"))]
+    switchable_active_mode: Option<Arc<AtomicU8>>,
 }
 
 impl RecoverySymbolService {
@@ -608,6 +705,92 @@ impl RecoverySymbolService {
             reuse_stats: Arc::new(ComputeReuseStats::default()),
             global_telemetry: None,
             helper_telemetry_key: 0,
+            #[cfg(any(test, feature = "test-utils"))]
+            switchable_active_mode: None,
+        }
+    }
+
+    /// Applies the test-only `REAL_NODE_REUSE_INIT` hook if installed, enabling zero-overhead
+    /// atomic switching between `B0`, `B1.1c`, and `B1.2_ttl500` on real `TestCluster` nodes.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub(crate) fn maybe_apply_real_node_reuse_init(mut self, helper_key: usize) -> Self {
+        let maybe_init = REAL_NODE_REUSE_INIT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let Some(init) = maybe_init else {
+            return self;
+        };
+        self.global_telemetry = Some(Arc::clone(&init.global_telemetry));
+        self.helper_telemetry_key = helper_key;
+        self.in_flight_v2 = Some(Arc::new(Mutex::new(HashMap::new())));
+        let stats_for_evict = Arc::clone(&self.reuse_stats);
+        let global_for_evict = Arc::clone(&init.global_telemetry);
+        let cache = Cache::builder()
+            .name("recovery_expanded_symbols_cache_realnode")
+            .weigher(|_k: &InFlightKey, v: &Arc<Symbols>| {
+                v.data().len().try_into().unwrap_or(u32::MAX)
+            })
+            .max_capacity(init.expanded_max_bytes)
+            .time_to_live(Duration::from_millis(init.expanded_ttl_ms))
+            .support_invalidation_closures()
+            .eviction_listener(move |_k, v: Arc<Symbols>, cause| {
+                let bytes = v.data().len() as u64;
+                stats_for_evict.record_evict_bytes(bytes);
+                global_for_evict.record_unsettled_evict(bytes);
+                match cause {
+                    RemovalCause::Size => {
+                        stats_for_evict
+                            .expanded_cache_evictions_capacity
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    RemovalCause::Expired => {
+                        stats_for_evict
+                            .expanded_cache_evictions_expired
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    RemovalCause::Explicit | RemovalCause::Replaced => {}
+                }
+            })
+            .build();
+        self.expanded_cache = Some(cache);
+        self.switchable_active_mode = Some(init.active_mode);
+        self
+    }
+
+    /// Clears both caches and resets reuse stats (for paired real-node pilot rounds).
+    #[cfg(any(test, feature = "test-utils"))]
+    #[allow(dead_code)]
+    pub(crate) fn clear_all_caches_and_reset_stats_for_test(&self) {
+        self.clear_cache_for_test();
+        self.reset_stats_for_test();
+    }
+
+    #[inline]
+    fn use_expanded_cache_now(&self) -> bool {
+        #[cfg(any(test, feature = "test-utils"))]
+        if let Some(flag) = &self.switchable_active_mode {
+            return flag.load(Ordering::Relaxed) == SWITCH_MODE_B1_2_TTL500;
+        }
+        true
+    }
+
+    #[inline]
+    fn effective_v2_mode(&self) -> Option<(bool, bool)> {
+        #[cfg(any(test, feature = "test-utils"))]
+        if let Some(flag) = &self.switchable_active_mode {
+            return if flag.load(Ordering::Relaxed) == SWITCH_MODE_B1_1C {
+                Some((true, true))
+            } else {
+                None
+            };
+        }
+        match self.reuse_mode {
+            RecoveryComputeReuseMode::InFlightCoalescingB1_1V2 {
+                reduce_pool_submits,
+                early_permit_release,
+            } => Some((reduce_pool_submits, early_permit_release)),
+            _ => None,
         }
     }
 
@@ -882,9 +1065,14 @@ impl RecoverySymbolService {
         source_sliver: Arc<Sliver>,
         leader_target_pair: SliverPairIndex,
         leader_arrival_ts_us: u64,
+        leader_request_origin: &'static str,
         submit_at: std::time::Instant,
     ) -> Result<GeneralRecoverySymbol, RecoverySymbolError> {
-        let _worker_guard = ActiveWorkerGuard::enter(self.global_telemetry.as_deref(), submit_at);
+        let _worker_guard = ActiveWorkerGuard::enter_with_origin(
+            self.global_telemetry.as_deref(),
+            submit_at,
+            leader_request_origin,
+        );
         let Some(in_flight) = &self.in_flight_v2 else {
             return self.handle_request_and_cache(
                 RecoverySymbolRequest {
@@ -1252,7 +1440,9 @@ impl RecoverySymbolService {
             encode_us,
             merkle_build_us,
             proof_extract_us,
-        ) = if let Some(expanded_cache) = &self.expanded_cache {
+        ) = if self.use_expanded_cache_now()
+            && let Some(expanded_cache) = &self.expanded_cache
+        {
             let inflight_key = InFlightKey {
                 blob_id,
                 source_id: cache_key.source_id,
@@ -1595,10 +1785,7 @@ impl Service<RecoverySymbolRequest> for RecoverySymbolService {
         let mut thread_pool = utils::clone_ready_service::<_, fn()>(&mut this.thread_pool);
         let arrival_ts_us = recovery_trace::now_us();
 
-        if let RecoveryComputeReuseMode::InFlightCoalescingB1_1V2 {
-            reduce_pool_submits,
-            early_permit_release,
-        } = this.reuse_mode
+        if let Some((reduce_pool_submits, early_permit_release)) = this.effective_v2_mode()
             && let Some(in_flight) = &this.in_flight_v2
         {
             let config = this.encoding_config.get_for_type(req.encoding_type);
@@ -1617,9 +1804,10 @@ impl Service<RecoverySymbolRequest> for RecoverySymbolService {
                     return async move {
                         thread_pool
                             .call(move || {
-                                let _wg = ActiveWorkerGuard::enter(
+                                let _wg = ActiveWorkerGuard::enter_with_origin(
                                     this.global_telemetry.as_deref(),
                                     submit_at,
+                                    this.request_origin,
                                 );
                                 this.handle_request_and_cache(req, arrival_ts_us)
                             })
@@ -1715,9 +1903,10 @@ impl Service<RecoverySymbolRequest> for RecoverySymbolService {
                             }
                             let res = thread_pool
                                 .call(move || {
-                                    let _wg = ActiveWorkerGuard::enter(
+                                    let _wg = ActiveWorkerGuard::enter_with_origin(
                                         this.global_telemetry.as_deref(),
                                         submit_at,
+                                        this.request_origin,
                                     );
                                     let cfg = this.encoding_config.get_for_type(req.encoding_type);
                                     match source_sliver.r#type() {
@@ -1760,6 +1949,7 @@ impl Service<RecoverySymbolRequest> for RecoverySymbolService {
                     source_sliver,
                     leader_target_pair,
                     arrival_ts_us,
+                    this.request_origin,
                     submit_at,
                 )
             });
@@ -1783,9 +1973,10 @@ impl Service<RecoverySymbolRequest> for RecoverySymbolService {
                 return async move {
                     thread_pool
                         .call(move || {
-                            let _wg = ActiveWorkerGuard::enter(
+                            let _wg = ActiveWorkerGuard::enter_with_origin(
                                 this.global_telemetry.as_deref(),
                                 submit_at,
+                                this.request_origin,
                             );
                             this.handle_request_and_cache(req, arrival_ts_us)
                         })
@@ -1856,7 +2047,11 @@ impl Service<RecoverySymbolRequest> for RecoverySymbolService {
         async move {
             thread_pool
                 .call(move || {
-                    let _wg = ActiveWorkerGuard::enter(this.global_telemetry.as_deref(), submit_at);
+                    let _wg = ActiveWorkerGuard::enter_with_origin(
+                        this.global_telemetry.as_deref(),
+                        submit_at,
+                        this.request_origin,
+                    );
                     this.handle_request_and_cache(req, arrival_ts_us)
                 })
                 .map(thread_pool::unwrap_or_resume_panic)
@@ -2825,6 +3020,144 @@ mod tests {
             1,
             "clearing blob_a must preserve blob_b"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn real_node_switchable_mode_switches_cleanly() -> TestResult {
+        struct ResetInitGuard;
+        impl Drop for ResetInitGuard {
+            fn drop(&mut self) {
+                install_real_node_reuse_init_for_test(None);
+            }
+        }
+
+        let _reset_guard = ResetInitGuard;
+        let enc_cfg = Arc::new(EncodingConfig::new(std::num::NonZeroU16::new(64).expect("nz")));
+        let enc = enc_cfg.get_for_type(EncodingType::RS2);
+        let data: Vec<u8> = (0..128 * 1024).map(|i| (i % 229) as u8).collect();
+        let (pairs, meta) = enc.encode_with_metadata(data)?;
+        let n_shards = enc_cfg.n_shards();
+        let bid = *meta.blob_id();
+        let src = Arc::new(Sliver::Primary(pairs[0].primary.clone()));
+        let base_derived = pairs[0].primary.symbols.len();
+        let derived_indices: Vec<u16> = (0..4).map(|i| (base_derived + i) as u16).collect();
+
+        let active_mode = Arc::new(AtomicU8::new(SWITCH_MODE_B0));
+        let gt = Arc::new(GlobalRuntimeTelemetry::default());
+        install_real_node_reuse_init_for_test(Some(RealNodeReuseInit {
+            active_mode: Arc::clone(&active_mode),
+            expanded_max_bytes: 16 * 1024 * 1024,
+            expanded_ttl_ms: 500,
+            global_telemetry: Arc::clone(&gt),
+        }));
+
+        let svc = symbol_service_with_mode(enc_cfg, RecoveryComputeReuseMode::BaselineB0, 1)
+            .maybe_apply_real_node_reuse_init(0);
+        let st = svc.compute_reuse_stats();
+
+        let expected_for = |tidx: u16| -> TestResult<GeneralRecoverySymbol> {
+            let tp = SliverIndex(tidx).to_pair_index::<Secondary>(n_shards);
+            Ok(GeneralRecoverySymbol::from_recovery_symbol(
+                pairs[0].primary.recovery_symbol_for_sliver(tp, &enc)?,
+                SliverIndex(tidx),
+            ))
+        };
+
+        // 1. B0: 2 sequential derived requests must trigger 2 encodes and 0 coalesced/expanded hits.
+        active_mode.store(SWITCH_MODE_B0, Ordering::Relaxed);
+        svc.clear_all_caches_and_reset_stats_for_test();
+        gt.reset();
+        for &tidx in &derived_indices[..2] {
+            let tp = SliverIndex(tidx).to_pair_index::<Secondary>(n_shards);
+            let actual = svc
+                .clone()
+                .ready()
+                .await?
+                .call(RecoverySymbolRequest {
+                    blob_id: bid,
+                    source_sliver: Arc::clone(&src),
+                    target_pair_index: tp,
+                    encoding_type: EncodingType::RS2,
+                })
+                .await?;
+            assert_eq!(actual, expected_for(tidx)?, "B0 byte mismatch");
+        }
+        assert_eq!(st.encode_calls.load(Ordering::Relaxed), 2);
+        assert_eq!(st.coalesced_followers.load(Ordering::Relaxed), 0);
+        assert_eq!(st.expanded_cache_hits.load(Ordering::Relaxed), 0);
+
+        // 2. B1.1c: 4 concurrent derived requests on 1-thread pool must coalesce into 1 encode.
+        active_mode.store(SWITCH_MODE_B1_1C, Ordering::Relaxed);
+        svc.clear_all_caches_and_reset_stats_for_test();
+        gt.reset();
+        let mut futs = Vec::new();
+        for &tidx in &derived_indices {
+            let mut h = svc.clone();
+            let s = Arc::clone(&src);
+            let tp = SliverIndex(tidx).to_pair_index::<Secondary>(n_shards);
+            futs.push(async move {
+                h.ready()
+                    .await
+                    .expect("ready")
+                    .call(RecoverySymbolRequest {
+                        blob_id: bid,
+                        source_sliver: s,
+                        target_pair_index: tp,
+                        encoding_type: EncodingType::RS2,
+                    })
+                    .await
+                    .expect("serve")
+            });
+        }
+        let results = futures::future::join_all(futs).await;
+        for (actual, &tidx) in results.iter().zip(&derived_indices) {
+            assert_eq!(actual, &expected_for(tidx)?, "B1.1c byte mismatch");
+        }
+        assert_eq!(st.encode_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(st.expanded_cache_hits.load(Ordering::Relaxed), 0);
+        assert!(st.coalesced_followers.load(Ordering::Relaxed) >= 1);
+
+        // 3. B1.2 (TTL 500 ms): 2 sequential derived requests must trigger 1 encode + 1 hit.
+        active_mode.store(SWITCH_MODE_B1_2_TTL500, Ordering::Relaxed);
+        svc.clear_all_caches_and_reset_stats_for_test();
+        gt.reset();
+        for &tidx in &derived_indices[..2] {
+            let tp = SliverIndex(tidx).to_pair_index::<Secondary>(n_shards);
+            let actual = svc
+                .clone()
+                .ready()
+                .await?
+                .call(RecoverySymbolRequest {
+                    blob_id: bid,
+                    source_sliver: Arc::clone(&src),
+                    target_pair_index: tp,
+                    encoding_type: EncodingType::RS2,
+                })
+                .await?;
+            assert_eq!(actual, expected_for(tidx)?, "B1.2 byte mismatch");
+        }
+        assert_eq!(st.encode_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(st.expanded_cache_hits.load(Ordering::Relaxed), 1);
+
+        // 4. Switch back to B0: expanded cache must NOT be consulted even without clearing.
+        active_mode.store(SWITCH_MODE_B0, Ordering::Relaxed);
+        let tp0 = SliverIndex(derived_indices[0]).to_pair_index::<Secondary>(n_shards);
+        let actual = svc
+            .clone()
+            .ready()
+            .await?
+            .call(RecoverySymbolRequest {
+                blob_id: bid,
+                source_sliver: src,
+                target_pair_index: tp0,
+                encoding_type: EncodingType::RS2,
+            })
+            .await?;
+        assert_eq!(actual, expected_for(derived_indices[0])?, "B0 revert mismatch");
+        assert_eq!(st.encode_calls.load(Ordering::Relaxed), 2);
+        assert_eq!(st.expanded_cache_hits.load(Ordering::Relaxed), 1);
+
         Ok(())
     }
 }
