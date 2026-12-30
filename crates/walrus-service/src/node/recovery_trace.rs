@@ -191,6 +191,19 @@ pub(crate) enum RecoveryTraceEvent {
         n_symbols_required: usize,
         candidates: Vec<CandidateNodeInfo>,
     },
+    /// Phase 2A-2 v2: full network, fault-model, and deterministic per-node RTT profile for a run.
+    RunNetworkProfile {
+        run_id: String,
+        harness_scope: &'static str,
+        fault_model: &'static str,
+        rtt_mechanism: &'static str,
+        n_shards: u16,
+        n_nodes: usize,
+        seed: u64,
+        rtt_target_ms: u64,
+        missing_pairs: Vec<u16>,
+        node_rtt_ms: Vec<f64>,
+    },
     /// Helper-side `RecoverySymbolService` completed a single request.
     HelperSymbolServed {
         source_axis: &'static str,
@@ -198,6 +211,7 @@ pub(crate) enum RecoveryTraceEvent {
         target_pair_index: u16,
         target_sliver_index: u16,
         is_source_target: bool,
+        request_origin: &'static str,
         receiver_id: Option<String>,
         arrival_ts_us: u64,
         exec_start_ts_us: u64,

@@ -111,6 +111,7 @@ pub(crate) struct RecoverySymbolService {
     encoding_config: Arc<EncodingConfig>,
     metrics: RecoverySymbolCacheMetrics,
     helper_node_id: Option<String>,
+    request_origin: &'static str,
 }
 
 impl RecoverySymbolService {
@@ -131,6 +132,7 @@ impl RecoverySymbolService {
             encoding_config,
             metrics: RecoverySymbolCacheMetrics::new(registry),
             helper_node_id: None,
+            request_origin: "recovery",
         }
     }
 
@@ -138,6 +140,22 @@ impl RecoverySymbolService {
     pub(crate) fn with_helper_node_id(mut self, node_id: String) -> Self {
         self.helper_node_id = Some(node_id);
         self
+    }
+
+    /// Labels requests emitted through this cloned service handle (e.g. `"recovery"` or
+    /// `"foreground"`), while sharing the underlying cache and thread pool.
+    #[allow(dead_code)]
+    pub(crate) fn with_request_origin(mut self, origin: &'static str) -> Self {
+        self.request_origin = origin;
+        self
+    }
+
+    /// Clears the recovery symbol Merkle cache and processes pending invalidations for tests.
+    #[cfg(any(test, feature = "test-utils"))]
+    #[allow(dead_code)]
+    pub(crate) fn clear_cache_for_test(&self) {
+        self.cache.invalidate_all();
+        self.cache.run_pending_tasks();
     }
 
     fn proof_from_cache_or_build<F>(
@@ -350,6 +368,7 @@ impl RecoverySymbolService {
                     target_pair_index: target_pair_index.0,
                     target_sliver_index: target_sliver_index.get(),
                     is_source_target,
+                    request_origin: self.request_origin,
                     receiver_id: None,
                     arrival_ts_us,
                     exec_start_ts_us,
