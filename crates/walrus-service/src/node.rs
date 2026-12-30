@@ -235,6 +235,8 @@ pub(crate) mod recovery_trace;
 mod phase2a1_bench;
 #[cfg(all(test, feature = "test-utils"))]
 mod phase2a2_b0_runner;
+#[cfg(all(test, feature = "test-utils"))]
+mod phase2a3_b1_runner;
 mod shard_sync;
 mod start_epoch_change_finisher;
 mod storage;
