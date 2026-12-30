@@ -1045,3 +1045,309 @@ async fn bench_path2_shard_sync() {
         println!("[phase2a1] wrote {}", trace_path.display());
     }
 }
+
+/// 3. Paired trace-off vs trace-on overhead calibration on real `RecoverySymbolService`
+/// and `RecoverSliver` at `n_shards = 1000` (10 MiB blob).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore]
+async fn bench_trace_overhead_calibration() {
+    let out_dir = PathBuf::from(OUT_BASE).join("results");
+    fs::create_dir_all(&out_dir).expect("create results dir");
+    let csv_path = out_dir.join("trace_overhead.csv");
+    let mut w = BufWriter::new(File::create(&csv_path).expect("create trace_overhead.csv"));
+    writeln!(
+        w,
+        "workload,blob_label,axis,cache_state,k,n_reps,off_med_us,off_p95_us,on_med_us,on_p95_us,delta_us,overhead_pct"
+    )
+    .expect("header");
+
+    let scratch_trace = PathBuf::from("/tmp/phase2a1_overhead_probe.jsonl");
+    let n_shards = 1000u16;
+    let enc_cfg = Arc::new(EncodingConfig::new(NonZeroU16::new(n_shards).expect("nz")));
+    let config = enc_cfg.get_for_type(EncodingType::RS2);
+    let blob_size = 10 * MIB;
+    let sym_size = config.symbol_size_for_blob(blob_size).expect("sym_size");
+    let p_len = config
+        .sliver_size_for_blob::<Primary>(blob_size)
+        .expect("p_len")
+        .get() as usize;
+    let s_len = config
+        .sliver_size_for_blob::<Secondary>(blob_size)
+        .expect("s_len")
+        .get() as usize;
+    let p_sliver = Arc::new(Sliver::Primary(SliverData::<Primary>::new(
+        deterministic_bytes(p_len, 0xAAAA_0001),
+        sym_size,
+        SliverIndex(0),
+    )));
+    let s_sliver = Arc::new(Sliver::Secondary(SliverData::<Secondary>::new(
+        deterministic_bytes(s_len, 0xBBBB_0002),
+        sym_size,
+        SliverIndex(0),
+    )));
+    let blob_id = BlobId([0x42; 32]);
+    let mut rng = StdRng::seed_from_u64(0x2A10_0001);
+    let reps = 31usize;
+
+    for &(axis_label, ref sliver, is_primary_source) in &[
+        ("primary_src", Arc::clone(&p_sliver), true),
+        ("secondary_src", Arc::clone(&s_sliver), false),
+    ] {
+        for &cache_state in &["cold", "warm"] {
+            for &k in &[1usize, 32] {
+                let mut all_targets: Vec<usize> = (0..n_shards as usize).collect();
+                all_targets.shuffle(&mut rng);
+                let targets: Vec<SliverPairIndex> = all_targets[..k]
+                    .iter()
+                    .map(|&ti| {
+                        let idx = SliverIndex(ti as u16);
+                        if is_primary_source {
+                            idx.to_pair_index::<Secondary>(NonZeroU16::new(n_shards).expect("nz"))
+                        } else {
+                            idx.to_pair_index::<Primary>(NonZeroU16::new(n_shards).expect("nz"))
+                        }
+                    })
+                    .collect();
+
+                let mut off_samples = Vec::with_capacity(reps);
+                let mut on_samples = Vec::with_capacity(reps);
+
+                for round in 0..reps {
+                    let order: [bool; 2] = if (round + k) % 2 == 0 {
+                        [false, true]
+                    } else {
+                        [true, false]
+                    };
+                    for &trace_on in &order {
+                        if trace_on {
+                            recovery_trace::enable_trace_file(&scratch_trace)
+                                .expect("enable trace");
+                        } else {
+                            recovery_trace::flush_and_disable();
+                        }
+
+                        let rss = make_rss(8, 64, enc_cfg.clone(), "overhead_probe");
+                        if cache_state == "warm" {
+                            let warm_idx = SliverIndex(0);
+                            let warm_pair = if is_primary_source {
+                                warm_idx.to_pair_index::<Secondary>(
+                                    NonZeroU16::new(n_shards).expect("nz"),
+                                )
+                            } else {
+                                warm_idx.to_pair_index::<Primary>(
+                                    NonZeroU16::new(n_shards).expect("nz"),
+                                )
+                            };
+                            let mut s = rss.clone();
+                            let _ = s
+                                .ready()
+                                .await
+                                .expect("ready")
+                                .call(RecoverySymbolRequest {
+                                    blob_id,
+                                    source_sliver: Arc::clone(sliver),
+                                    encoding_type: EncodingType::RS2,
+                                    target_pair_index: warm_pair,
+                                })
+                                .await
+                                .expect("warm");
+                        }
+
+                        let t0 = Instant::now();
+                        let mut futs = Vec::with_capacity(k);
+                        for &target_pair in &targets {
+                            let mut svc = rss.clone();
+                            let slv = Arc::clone(sliver);
+                            futs.push(async move {
+                                svc.ready()
+                                    .await
+                                    .expect("ready")
+                                    .call(RecoverySymbolRequest {
+                                        blob_id,
+                                        source_sliver: slv,
+                                        encoding_type: EncodingType::RS2,
+                                        target_pair_index: target_pair,
+                                    })
+                                    .await
+                                    .expect("serve")
+                            });
+                        }
+                        let _ = join_all(futs).await;
+                        let elapsed_us = t0.elapsed().as_secs_f64() * 1e6;
+                        if trace_on {
+                            recovery_trace::flush_and_disable();
+                            on_samples.push(elapsed_us);
+                        } else {
+                            off_samples.push(elapsed_us);
+                        }
+                    }
+                }
+
+                let off_med = median_us(&off_samples);
+                let on_med = median_us(&on_samples);
+                let delta = on_med - off_med;
+                let pct = if off_med > 0.0 {
+                    (delta / off_med) * 100.0
+                } else {
+                    0.0
+                };
+                writeln!(
+                    w,
+                    "rss_service,10MiB,{axis_label},{cache_state},{k},{reps},{off_med:.2},{:.2},{on_med:.2},{:.2},{delta:.2},{pct:.2}",
+                    p95_us(&off_samples),
+                    p95_us(&on_samples)
+                )
+                .expect("write row");
+            }
+        }
+    }
+
+    // RecoverSliver end-to-end overhead probe (5 paired rounds, 10 MiB, 100 nodes x 10 shards)
+    let (committee, _) = build_committee_1000_shards(0x2A1D, 100);
+    let prev_committee =
+        Committee::new(committee.members().to_vec(), 0, committee.n_shards()).expect("prev");
+    let active = Arc::new(ActiveCommittees::new(committee.clone(), Some(prev_committee)));
+    let data = deterministic_bytes(blob_size as usize, 0xCAFE_2A10);
+    let (pairs, metadata) = config.encode_with_metadata(data).expect("encode");
+    let pairs = Arc::new(pairs);
+    let metadata = Arc::new(metadata);
+    let rss = make_rss(8, 2000, enc_cfg.clone(), "overhead_rs");
+    let mut services = HashMap::new();
+    for member in committee.members() {
+        let pairs = Arc::clone(&pairs);
+        let rss = rss.clone();
+        let shard_ids = member.shard_ids.clone();
+        let enc_cfg = Arc::clone(&enc_cfg);
+        let svc = tower::util::service_fn(move |req: Request| {
+            let pairs = Arc::clone(&pairs);
+            let rss = rss.clone();
+            let shard_ids = shard_ids.clone();
+            let enc_cfg = Arc::clone(&enc_cfg);
+            async move {
+                match req {
+                    Request::ListVerifiedRecoverySymbols {
+                        filter,
+                        metadata,
+                        target_index,
+                        target_type,
+                    } => {
+                        let target_pair = if target_type == SliverType::Primary {
+                            target_index.to_pair_index::<Primary>(enc_cfg.n_shards())
+                        } else {
+                            target_index.to_pair_index::<Secondary>(enc_cfg.n_shards())
+                        };
+                        let mut out = Vec::new();
+                        for &sid in &shard_ids {
+                            let pair_idx =
+                                sid.to_pair_index(enc_cfg.n_shards(), metadata.blob_id());
+                            let source_sliver = if target_type == SliverType::Primary {
+                                Arc::new(Sliver::Secondary(
+                                    pairs[pair_idx.0 as usize].secondary.clone(),
+                                ))
+                            } else {
+                                Arc::new(Sliver::Primary(
+                                    pairs[pair_idx.0 as usize].primary.clone(),
+                                ))
+                            };
+                            let mut s = rss.clone();
+                            let sym = s
+                                .ready()
+                                .await
+                                .expect("ready")
+                                .call(RecoverySymbolRequest {
+                                    blob_id: *metadata.blob_id(),
+                                    source_sliver,
+                                    encoding_type: EncodingType::RS2,
+                                    target_pair_index: target_pair,
+                                })
+                                .await
+                                .expect("rss");
+                            if filter.accepts(&sym) {
+                                sym.verify(
+                                    metadata.metadata(),
+                                    &enc_cfg,
+                                    target_index,
+                                    target_type,
+                                )
+                                .expect("verify");
+                                out.push(sym);
+                            }
+                        }
+                        Ok(Response::VerifiedRecoverySymbols(out))
+                    }
+                    other => panic!("unexpected: {other:?}"),
+                }
+            }
+        })
+        .boxed_clone();
+        services.insert(member.public_key.clone(), svc);
+    }
+
+    let cs = NodeCommitteeService::builder()
+        .randomness(StdRng::seed_from_u64(0x9001))
+        .config(CommitteeServiceConfig {
+            sliver_request_timeout: Duration::from_secs(30),
+            ..Default::default()
+        })
+        .build_with_factory(
+            StaticLookupService(active),
+            InProcServiceFactory { services },
+        )
+        .await
+        .expect("cs");
+
+    for target_type in [SliverType::Primary, SliverType::Secondary] {
+        let mut off_s = Vec::new();
+        let mut on_s = Vec::new();
+        let axis_name = if target_type.is_primary() {
+            "primary"
+        } else {
+            "secondary"
+        };
+        for round in 0..5usize {
+            let order: [bool; 2] = if round % 2 == 0 {
+                [false, true]
+            } else {
+                [true, false]
+            };
+            for &trace_on in &order {
+                if trace_on {
+                    recovery_trace::enable_trace_file(&scratch_trace).expect("enable trace");
+                } else {
+                    recovery_trace::flush_and_disable();
+                }
+                let t0 = Instant::now();
+                let _ = cs
+                    .recover_sliver(metadata.clone(), SliverPairIndex(10), target_type, 1)
+                    .await
+                    .expect("recover");
+                let elapsed_us = t0.elapsed().as_secs_f64() * 1e6;
+                if trace_on {
+                    recovery_trace::flush_and_disable();
+                    on_s.push(elapsed_us);
+                } else {
+                    off_s.push(elapsed_us);
+                }
+            }
+        }
+        let off_med = median_us(&off_s);
+        let on_med = median_us(&on_s);
+        let delta = on_med - off_med;
+        let pct = if off_med > 0.0 {
+            (delta / off_med) * 100.0
+        } else {
+            0.0
+        };
+        writeln!(
+            w,
+            "recover_sliver_n1000,10MiB,{axis_name},warm,1,5,{off_med:.2},{:.2},{on_med:.2},{:.2},{delta:.2},{pct:.2}",
+            p95_us(&off_s),
+            p95_us(&on_s)
+        )
+        .expect("write row");
+    }
+
+    w.flush().expect("flush");
+    let _ = fs::remove_file(&scratch_trace);
+    println!("[phase2a1] wrote {}", csv_path.display());
+}
