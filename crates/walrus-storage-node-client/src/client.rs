@@ -58,6 +58,35 @@ use crate::{
 mod builder;
 pub use builder::StorageNodeClientBuilder;
 
+/// Split fetch/verify timing metadata for `list_and_verify_recovery_symbols`.
+#[derive(Debug, Clone)]
+pub struct TimedRecoverySymbols {
+    /// Verified symbols retained after filtering and proof verification.
+    pub symbols: Vec<GeneralRecoverySymbol>,
+    /// Network fetch latency for `list_recovery_symbols`, in microseconds.
+    pub rpc_fetch_us: u64,
+    /// Per-symbol Merkle verification latency, in microseconds.
+    pub verify_symbols_us: u64,
+    /// Total number of symbols returned by the server before verification.
+    pub returned_count: usize,
+    /// Number of symbols rejected by filter or Merkle proof verification.
+    pub failed_verify_count: usize,
+    /// Exact server return order of symbol identifiers.
+    pub returned_symbol_ids_order: Vec<String>,
+    /// Estimated BCS-serialized bytes of the returned symbols (including proofs).
+    pub returned_bytes_est: usize,
+}
+
+/// Optional callback invoked when `list_and_verify_recovery_symbols` completes.
+pub type SymbolTimingHook = fn(BlobId, SliverIndex, SliverType, &TimedRecoverySymbols);
+
+static SYMBOL_TIMING_HOOK: std::sync::OnceLock<SymbolTimingHook> = std::sync::OnceLock::new();
+
+/// Registers an optional global hook to observe split fetch/verify timings.
+pub fn set_symbol_timing_hook(hook: SymbolTimingHook) -> Result<(), SymbolTimingHook> {
+    SYMBOL_TIMING_HOOK.set(hook)
+}
+
 mod middleware;
 
 /// Indicates how the storage node should treat uploads.
@@ -629,21 +658,30 @@ impl StorageNodeClient {
         self.send_and_parse_bcs_response(request, template).await
     }
 
-    /// Gets and verifies multiple recovery symbols.
+    /// Gets and verifies multiple recovery symbols, returning split fetch/verify timing metadata.
     #[tracing::instrument(
         skip_all, fields(walrus.blob_id = %metadata.blob_id(),), err(level = Level::DEBUG)
     )]
-    pub async fn list_and_verify_recovery_symbols(
+    pub async fn list_and_verify_recovery_symbols_timed(
         &self,
         filter: RecoverySymbolsFilter,
         metadata: Arc<VerifiedBlobMetadataWithId>,
         encoding_config: Arc<EncodingConfig>,
         target_index: SliverIndex,
         target_type: SliverType,
-    ) -> Result<Vec<GeneralRecoverySymbol>, NodeError> {
+    ) -> Result<TimedRecoverySymbols, NodeError> {
+        let fetch_start = std::time::Instant::now();
         let mut symbols = self
             .list_recovery_symbols(metadata.blob_id(), &filter)
             .await?;
+        let rpc_fetch_us = fetch_start.elapsed().as_micros() as u64;
+        let returned_count = symbols.len();
+        let returned_symbol_ids_order: Vec<String> =
+            symbols.iter().map(|s| s.id().to_string()).collect();
+        let returned_bytes_est: usize = symbols
+            .iter()
+            .map(|s| bcs::serialized_size(s).unwrap_or(0))
+            .sum();
         tracing::trace!(
             n_symbols = symbols.len(),
             "the server returned recovery symbols"
@@ -653,7 +691,9 @@ impl StorageNodeClient {
         // `spawn_blocking` closure, where the parent tracing span context is lost.
         let blob_id = *metadata.blob_id();
 
-        tokio::task::spawn_blocking(move || {
+        let (verify_symbols_us, failed_verify_count, result) = tokio::task::spawn_blocking(move || {
+            let verify_start = std::time::Instant::now();
+            let mut failed_verify_count = 0usize;
             let mut final_error =
                 NodeError::other(ListAndVerifyRecoverySymbolsError::EmptyResponse);
 
@@ -667,6 +707,7 @@ impl StorageNodeClient {
                 .entered();
 
                 if !filter.accepts(symbol) {
+                    failed_verify_count += 1;
                     tracing::warn!(
                         walrus.blob_id = %blob_id,
                         walrus.symbol.id = %symbol_id,
@@ -684,6 +725,7 @@ impl StorageNodeClient {
                     target_index,
                     target_type,
                 ) {
+                    failed_verify_count += 1;
                     tracing::warn!(
                         ?error,
                         walrus.blob_id = %blob_id,
@@ -700,14 +742,54 @@ impl StorageNodeClient {
                 true
             });
 
-            if symbols.is_empty() {
+            let verify_symbols_us = verify_start.elapsed().as_micros() as u64;
+            let res = if symbols.is_empty() {
                 Err(final_error)
             } else {
                 Ok(symbols)
-            }
+            };
+            (verify_symbols_us, failed_verify_count, res)
         })
         .await
-        .map_err(|_| NodeError::other(ListAndVerifyRecoverySymbolsError::BackgroundWorkerFailed))?
+        .map_err(|_| NodeError::other(ListAndVerifyRecoverySymbolsError::BackgroundWorkerFailed))?;
+
+        let symbols = result?;
+        Ok(TimedRecoverySymbols {
+            symbols,
+            rpc_fetch_us,
+            verify_symbols_us,
+            returned_count,
+            failed_verify_count,
+            returned_symbol_ids_order,
+            returned_bytes_est,
+        })
+    }
+
+    /// Gets and verifies multiple recovery symbols.
+    #[tracing::instrument(
+        skip_all, fields(walrus.blob_id = %metadata.blob_id(),), err(level = Level::DEBUG)
+    )]
+    pub async fn list_and_verify_recovery_symbols(
+        &self,
+        filter: RecoverySymbolsFilter,
+        metadata: Arc<VerifiedBlobMetadataWithId>,
+        encoding_config: Arc<EncodingConfig>,
+        target_index: SliverIndex,
+        target_type: SliverType,
+    ) -> Result<Vec<GeneralRecoverySymbol>, NodeError> {
+        let res = self
+            .list_and_verify_recovery_symbols_timed(
+                filter,
+                metadata.clone(),
+                encoding_config,
+                target_index,
+                target_type,
+            )
+            .await?;
+        if let Some(hook) = SYMBOL_TIMING_HOOK.get() {
+            hook(*metadata.blob_id(), target_index, target_type, &res);
+        }
+        Ok(res.symbols)
     }
 
     /// Gets multiple decoding symbols for recovering the specified target slivers.

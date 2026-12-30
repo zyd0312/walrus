@@ -38,7 +38,10 @@ use super::{
     constants,
     metrics::{CommonDatabaseMetrics, Labels, OperationType},
 };
-use crate::utils;
+use crate::{
+    node::recovery_trace::{self, RecoveryTraceEvent},
+    utils,
+};
 
 /// Primary sliver data stored in the database.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -225,6 +228,7 @@ impl RocksDbSliverStore {
         );
 
         Ok(ShardSliverStore {
+            shard_index: shard,
             metrics,
             backend: ShardSliverStoreBackend::RocksDb(RocksDbShardSliverStore {
                 primary_slivers,
@@ -239,6 +243,7 @@ impl RocksDbSliverStore {
 /// Backend storage for a single Walrus shard.
 #[derive(Debug, Clone)]
 pub(crate) struct ShardSliverStore {
+    shard_index: ShardIndex,
     metrics: CommonDatabaseMetrics,
     backend: ShardSliverStoreBackend,
 }
@@ -267,6 +272,10 @@ impl ShardSliverStore {
     pub(crate) async fn put(&self, blob_id: BlobId, sliver: Sliver) -> Result<(), TypedStoreError> {
         let start = Instant::now();
         let sliver_type = sliver.r#type();
+        let value_bytes = match &sliver {
+            Sliver::Primary(s) => s.symbols.data().len(),
+            Sliver::Secondary(s) => s.symbols.data().len(),
+        };
         let response = match &self.backend {
             ShardSliverStoreBackend::RocksDb(store) => match sliver {
                 Sliver::Primary(primary) => {
@@ -289,6 +298,7 @@ impl ShardSliverStore {
                 }
             },
         };
+        let elapsed = start.elapsed();
         self.metrics.observe_operation_duration(
             sliver_labels(
                 sliver_type,
@@ -296,7 +306,23 @@ impl ShardSliverStore {
                 "INSERT (blob_id, sliver)",
             )
             .with_response(response.as_ref()),
-            start.elapsed(),
+            elapsed,
+        );
+        recovery_trace::emit(
+            None,
+            None,
+            Some(blob_id.to_string()),
+            Some(self.shard_index.0),
+            RecoveryTraceEvent::SliverDbWrite {
+                sliver_type: if sliver_type.is_primary() {
+                    "primary"
+                } else {
+                    "secondary"
+                },
+                duration_us: elapsed.as_micros() as u64,
+                value_bytes,
+                ok: response.is_ok(),
+            },
         );
         response
     }
@@ -320,11 +346,35 @@ impl ShardSliverStore {
                 .get_secondary(blob_id)
                 .map(|sliver| sliver.map(Sliver::Secondary)),
         };
+        let elapsed = start.elapsed();
         self.metrics.observe_operation_duration(
             sliver_labels(sliver_type, OperationType::Get, query_summary)
                 .with_response(response.as_ref()),
-            start.elapsed(),
+            elapsed,
         );
+        if recovery_trace::is_enabled() {
+            let (found, value_bytes) = match &response {
+                Ok(Some(Sliver::Primary(s))) => (true, s.symbols.data().len()),
+                Ok(Some(Sliver::Secondary(s))) => (true, s.symbols.data().len()),
+                _ => (false, 0),
+            };
+            recovery_trace::emit(
+                None,
+                None,
+                Some(blob_id.to_string()),
+                Some(self.shard_index.0),
+                RecoveryTraceEvent::SliverDbRead {
+                    sliver_type: if sliver_type.is_primary() {
+                        "primary"
+                    } else {
+                        "secondary"
+                    },
+                    duration_us: elapsed.as_micros() as u64,
+                    value_bytes,
+                    found,
+                },
+            );
+        }
         response
     }
 

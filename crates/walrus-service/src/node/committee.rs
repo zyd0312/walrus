@@ -30,8 +30,8 @@ use walrus_sui::{
 
 use self::node_service::NodeService;
 
-mod committee_service;
-mod node_service;
+pub(super) mod committee_service;
+pub(super) mod node_service;
 mod request_futures;
 
 pub(crate) use self::{

@@ -7,6 +7,7 @@ use std::{
     time::Duration,
 };
 
+use fastcrypto::traits::KeyPair as _;
 use futures::{
     FutureExt as _,
     StreamExt,
@@ -55,6 +56,7 @@ use super::{
     },
     storage::{PendingRecoverBlob, Storage},
     system_events::{CompletableHandle, EventHandle},
+    recovery_trace::{self, RecoveryTraceEvent},
 };
 use crate::{
     common::utils::{self, FutureHelpers as _},
@@ -900,13 +902,36 @@ impl BlobSynchronizer {
             .inc();
         }
 
-        let shared_metadata = this
+        let blob_sync_start = Instant::now();
+        let node_id_str = this.node.protocol_key_pair.as_ref().public().to_string();
+        recovery_trace::emit(
+            Some(node_id_str.as_str()),
+            Some(this.certified_epoch),
+            Some(this.blob_id.to_string()),
+            None,
+            RecoveryTraceEvent::BlobSyncStart {
+                certified_epoch: this.certified_epoch,
+            },
+        );
+
+        let meta_start = Instant::now();
+        let (meta_was_recovered, shared_metadata) = this
             .clone()
             .recover_metadata()
             .observe_future(histograms.clone(), labels_from_metadata_result)
-            .map_ok(|(_, metadata)| Arc::new(metadata))
+            .map_ok(|(was_rec, metadata)| (was_rec, Arc::new(metadata)))
             .await
             .expect("database operations should not fail");
+        recovery_trace::emit(
+            Some(node_id_str.as_str()),
+            Some(this.certified_epoch),
+            Some(this.blob_id.to_string()),
+            None,
+            RecoveryTraceEvent::BlobSyncMetadataReady {
+                was_recovered: meta_was_recovered,
+                duration_us: meta_start.elapsed().as_micros() as u64,
+            },
+        );
 
         while let Err(error) = this
             .clone()
@@ -927,6 +952,17 @@ impl BlobSynchronizer {
             );
             tokio::time::sleep(backoff_duration).await;
         }
+
+        recovery_trace::emit(
+            Some(node_id_str.as_str()),
+            Some(this.certified_epoch),
+            Some(this.blob_id.to_string()),
+            None,
+            RecoveryTraceEvent::BlobSyncEnd {
+                duration_us: blob_sync_start.elapsed().as_micros() as u64,
+                outcome: "ok",
+            },
+        );
 
         this.node.clear_recovery_deferral(&this.blob_id).await;
     }
@@ -973,17 +1009,30 @@ impl BlobSynchronizer {
                     .recover_slivers_for_shard(shared_metadata.clone(), shard)
             });
 
+        let blob_id_str = self.blob_id.to_string();
+        let certified_epoch = self.certified_epoch;
         let futures_with_permits = stream::iter(futures_iter).then(move |future| {
             let permits = sliver_permits.clone();
+            let blob_id_str = blob_id_str.clone();
 
             // We use a future to get the permit. Only then is the future returned from the stream
             // to be awaited.
             #[allow(clippy::async_yields_async)]
             async move {
+                let wait_start = Instant::now();
                 let claimed_permit = permits
                     .acquire_owned()
                     .await
                     .expect("semaphore should not been dropped");
+                recovery_trace::emit(
+                    None,
+                    Some(certified_epoch),
+                    Some(blob_id_str),
+                    None,
+                    RecoveryTraceEvent::BlobSyncPermitWait {
+                        wait_us: wait_start.elapsed().as_micros() as u64,
+                    },
+                );
                 // Attach the permit to the future, so that it is held until the future completes.
                 future.map(|result| (result, claimed_permit))
             }
@@ -1159,6 +1208,19 @@ impl BlobSynchronizer {
 
             Span::current().record("walrus.sliver.pair_index", field::display(sliver_id));
 
+            let node_id_str = self.node.protocol_key_pair.as_ref().public().to_string();
+            let axis_name = A::NAME;
+            recovery_trace::emit(
+                Some(node_id_str.as_str()),
+                Some(self.certified_epoch),
+                Some(self.blob_id.to_string()),
+                Some(shard.0),
+                RecoveryTraceEvent::BlobSyncSliverStart {
+                    axis: axis_name,
+                    pair_index: sliver_id.0,
+                },
+            );
+
             let is_stored = {
                 let shard = shard_storage.clone();
                 let blob_id = self.blob_id;
@@ -1168,25 +1230,71 @@ impl BlobSynchronizer {
             };
             if is_stored {
                 tracing::debug!("not syncing sliver: already stored");
+                recovery_trace::emit(
+                    Some(node_id_str.as_str()),
+                    Some(self.certified_epoch),
+                    Some(self.blob_id.to_string()),
+                    Some(shard.0),
+                    RecoveryTraceEvent::BlobSyncSliverDone {
+                        axis: axis_name,
+                        pair_index: sliver_id.0,
+                        already_stored: true,
+                        recover_us: 0,
+                        put_us: 0,
+                        outcome: "already_stored",
+                    },
+                );
                 return Ok(false);
             }
             tracing::debug!("syncing sliver");
 
+            let recover_start = Instant::now();
             let sliver_or_proof = self
                 .committee_service()
                 .recover_sliver(metadata, sliver_id, A::sliver_type(), self.certified_epoch)
                 .await;
+            let recover_us = recover_start.elapsed().as_micros() as u64;
 
             sui_macros::fail_point_async!("fail_point_recover_sliver_before_put_sliver");
 
             match sliver_or_proof {
                 Ok(sliver) => {
+                    let put_start = Instant::now();
                     shard_storage.put_sliver(self.blob_id, sliver).await?;
+                    let put_us = put_start.elapsed().as_micros() as u64;
                     tracing::debug!("sliver successfully synced");
+                    recovery_trace::emit(
+                        Some(node_id_str.as_str()),
+                        Some(self.certified_epoch),
+                        Some(self.blob_id.to_string()),
+                        Some(shard.0),
+                        RecoveryTraceEvent::BlobSyncSliverDone {
+                            axis: axis_name,
+                            pair_index: sliver_id.0,
+                            already_stored: false,
+                            recover_us,
+                            put_us,
+                            outcome: "ok",
+                        },
+                    );
                     Ok(true)
                 }
                 Err(proof) => {
                     tracing::debug!("sliver inconsistent");
+                    recovery_trace::emit(
+                        Some(node_id_str.as_str()),
+                        Some(self.certified_epoch),
+                        Some(self.blob_id.to_string()),
+                        Some(shard.0),
+                        RecoveryTraceEvent::BlobSyncSliverDone {
+                            axis: axis_name,
+                            pair_index: sliver_id.0,
+                            already_stored: false,
+                            recover_us,
+                            put_us: 0,
+                            outcome: "inconsistent",
+                        },
+                    );
                     Err(RecoverSliverError::Inconsistent(proof))
                 }
             }

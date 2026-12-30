@@ -7,6 +7,7 @@ use std::{
     time::Duration,
 };
 
+use fastcrypto::traits::KeyPair as _;
 use futures::{StreamExt, stream::FuturesUnordered};
 #[cfg(msim)]
 use sui_macros::{fail_point_arg, fail_point_async, fail_point_if};
@@ -811,21 +812,57 @@ impl ShardSyncHandler {
             // Whether to directly recover the shard instead of using shard sync.
             let mut directly_recover_shard = false;
             let mut shard_sync_success = false;
+            let mut attempt = 0u64;
             loop {
+                attempt += 1;
                 tracing::info!(
                     shard_index=%shard_index,
                     ?directly_recover_shard,
                     "syncing shard to the beginning of epoch {}",
                     current_event_epoch
                 );
-                match shard_sync_handler_clone
+                let task_start = Instant::now();
+                let node_id_str = shard_sync_handler_clone
+                    .node
+                    .protocol_key_pair
+                    .as_ref()
+                    .public()
+                    .to_string();
+                crate::node::recovery_trace::emit(
+                    Some(node_id_str.as_str()),
+                    Some(current_event_epoch),
+                    None,
+                    Some(shard_index.0),
+                    crate::node::recovery_trace::RecoveryTraceEvent::ShardSyncTaskStart {
+                        attempt,
+                        directly_recover_shard,
+                    },
+                );
+                let sync_res = shard_sync_handler_clone
                     .sync_shard_impl(
                         shard_storage.clone(),
                         current_event_epoch,
                         directly_recover_shard,
                     )
-                    .await
-                {
+                    .await;
+                let result_label = match &sync_res {
+                    SyncShardResult::Success => "success",
+                    SyncShardResult::Failed => "failed",
+                    SyncShardResult::RetryAfterBackoff { .. } => "retry",
+                };
+                crate::node::recovery_trace::emit(
+                    Some(node_id_str.as_str()),
+                    Some(current_event_epoch),
+                    None,
+                    Some(shard_index.0),
+                    crate::node::recovery_trace::RecoveryTraceEvent::ShardSyncTaskEnd {
+                        attempt,
+                        directly_recover_shard,
+                        result: result_label,
+                        duration_us: task_start.elapsed().as_micros() as u64,
+                    },
+                );
+                match sync_res {
                     SyncShardResult::Success => {
                         shard_sync_success = true;
                         break;

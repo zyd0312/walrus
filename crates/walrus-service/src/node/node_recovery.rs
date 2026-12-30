@@ -3,6 +3,7 @@
 
 use std::{sync::Arc, time::Duration};
 
+use fastcrypto::traits::KeyPair as _;
 use futures::stream::{FuturesUnordered, StreamExt};
 use sui_macros::fail_point_async;
 use tokio::sync::{Mutex, watch};
@@ -13,6 +14,7 @@ use super::{
     StorageNodeInner,
     blob_sync::{BlobSyncHandler, SyncStatus},
     config::NodeRecoveryConfig,
+    recovery_trace::{self, RecoveryTraceEvent},
     shard_sync::ShardSyncHandler,
 };
 use crate::node::{
@@ -272,7 +274,7 @@ async fn wait_until_ready_to_scan(
 }
 
 /// The outcome of one recovery run.
-enum RunOutcome {
+pub(super) enum RunOutcome {
     /// The recovery completed: the completion instruction was applied and epoch sync done
     /// attested.
     Completed,
@@ -385,7 +387,7 @@ async fn run_service(
 /// leave the sync baseline unchanged and returns early with [`RunOutcome::Superseded`] when
 /// the baseline changes (see [`run_is_superseded`]).
 #[allow(clippy::too_many_arguments)]
-async fn run_recovery(
+pub(super) async fn run_recovery(
     node: &Arc<StorageNodeInner>,
     blob_sync_handler: &BlobSyncHandler,
     shard_sync_handler: &ShardSyncHandler,
@@ -405,6 +407,7 @@ async fn run_recovery(
         0,
     );
 
+    let mut pass_index = 0u64;
     loop {
         // Block until the node is ready to run a recovery scan pass. Stops the recovery
         // task if the node started catching up.
@@ -417,6 +420,24 @@ async fn run_recovery(
             ScanReadiness::Ready => {}
             ScanReadiness::CatchingUp => return RunOutcome::Superseded,
         }
+
+        pass_index += 1;
+        let pass_start = std::time::Instant::now();
+        let mut blobs_scanned = 0u64;
+        let mut blobs_skipped_stored = 0u64;
+        let mut blobs_skipped_not_certified = 0u64;
+        let mut blobs_scheduled = 0u64;
+        let node_id_str = node.protocol_key_pair.as_ref().public().to_string();
+        recovery_trace::emit(
+            Some(node_id_str.as_str()),
+            Some(target_epoch),
+            None,
+            None,
+            RecoveryTraceEvent::NodeRecoveryPassStart {
+                pass_index,
+                target_epoch,
+            },
+        );
 
         // Keep track of ongoing blob syncs. Note that the memory usage of this list
         // is capped by `max_concurrent_blob_syncs_during_recovery`.
@@ -453,6 +474,7 @@ async fn run_recovery(
                     break;
                 }
             };
+            blobs_scanned += 1;
 
             // An epoch change may have started shard syncs for newly gained shards while
             // this pass is running. Stop starting new blob syncs and park: per-blob
@@ -484,6 +506,7 @@ async fn run_recovery(
             if !blob_info.is_certified(node.current_committee_epoch()) {
                 // Skip blobs that are not certified in the given epoch. This
                 // includes blobs that are invalid or expired.
+                blobs_skipped_not_certified += 1;
                 tracing::debug!(
                     walrus.blob_id = %blob_id,
                     walrus.blob_target_epoch = target_epoch,
@@ -499,6 +522,7 @@ async fn run_recovery(
                 node.is_stored_at_all_shards_at_latest_epoch(&blob_id).await
             {
                 if stored_at_all_shards {
+                    blobs_skipped_stored += 1;
                     tracing::debug!(
                         walrus.blob_target_epoch = target_epoch,
                         walrus.current_epoch = node.current_committee_epoch(),
@@ -549,6 +573,17 @@ async fn run_recovery(
                 recoverying_epoch = target_epoch,
                 "start recovery sync for blob"
             );
+            blobs_scheduled += 1;
+            recovery_trace::emit(
+                Some(node_id_str.as_str()),
+                Some(target_epoch),
+                Some(blob_id.to_string()),
+                None,
+                RecoveryTraceEvent::NodeRecoveryBlobScheduled {
+                    pass_index,
+                    target_epoch,
+                },
+            );
             node.metrics.node_recovery_ongoing_blob_syncs.inc();
             let start_sync_result = blob_sync_handler
                 .start_sync(
@@ -587,6 +622,24 @@ async fn run_recovery(
         while (ongoing_syncs.next().await).is_some() {
             // Each sync completion automatically releases its permit
         }
+
+        recovery_trace::emit(
+            Some(node_id_str.as_str()),
+            Some(target_epoch),
+            None,
+            None,
+            RecoveryTraceEvent::NodeRecoveryPassEnd {
+                pass_index,
+                target_epoch,
+                blobs_scanned,
+                blobs_skipped_stored,
+                blobs_skipped_not_certified,
+                blobs_scheduled,
+                has_more_blobs,
+                interrupted: scan_pass_interrupted,
+                duration_us: pass_start.elapsed().as_micros() as u64,
+            },
+        );
 
         if superseded {
             return RunOutcome::Superseded;

@@ -14,7 +14,9 @@ pub use self::{
         StorageNodeClient,
         StorageNodeClientBuilder,
         SymbolIdFilter,
+        TimedRecoverySymbols,
         UploadIntent,
+        set_symbol_timing_hook,
     },
     error::{ClientBuildError, NodeError},
 };

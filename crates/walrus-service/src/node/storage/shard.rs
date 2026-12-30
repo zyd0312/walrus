@@ -54,6 +54,7 @@ use crate::node::{
     blob_retirement_notifier::ExecutionResultWithRetirementCheck,
     config::ShardSyncConfig,
     errors::{StoreSliverError, SyncShardClientError},
+    recovery_trace::{self, RecoveryTraceEvent},
     shard_sync,
 };
 
@@ -797,6 +798,7 @@ impl ShardStorage {
                 )
                 .set(i64::from(next_starting_blob_id.first_two_bytes()));
 
+                let fetch_start = Instant::now();
                 let fetched_slivers = node
                     .committee_service
                     .sync_shard_before_epoch(
@@ -808,14 +810,18 @@ impl ShardStorage {
                         &node.protocol_key_pair,
                     )
                     .await?;
+                let fetch_us = fetch_start.elapsed().as_micros() as u64;
 
+                let verify_start = Instant::now();
                 let verification_results = if config.verify_fetched_slivers {
                     self.verify_fetched_slivers(&node, &fetched_slivers, sliver_type, config)
                         .await?
                 } else {
                     FetchedSliverVerificationResults::default()
                 };
+                let verify_us = verify_start.elapsed().as_micros() as u64;
 
+                let persist_start = Instant::now();
                 next_blob_info = self.batch_fetched_slivers_and_check_missing_blobs(
                     epoch,
                     &node,
@@ -862,6 +868,44 @@ impl ShardStorage {
                 }
 
                 batch.write()?;
+                let persist_us = persist_start.elapsed().as_micros() as u64;
+
+                if recovery_trace::is_enabled() {
+                    let fetched_bytes: usize = fetched_slivers
+                        .iter()
+                        .map(|(_, s)| match s {
+                            Sliver::Primary(p) => p.symbols.data().len(),
+                            Sliver::Secondary(sec) => sec.symbols.data().len(),
+                        })
+                        .sum();
+                    let invalid_count = verification_results.invalid_blob_ids.len();
+                    let retired_count = verification_results.retired_blob_ids.len();
+                    let valid_count = fetched_slivers
+                        .len()
+                        .saturating_sub(invalid_count + retired_count);
+                    let node_id_str = node.protocol_key_pair.as_ref().public().to_string();
+                    recovery_trace::emit(
+                        Some(node_id_str.as_str()),
+                        Some(epoch),
+                        None,
+                        Some(self.id.0),
+                        RecoveryTraceEvent::ShardDirectTransferBatch {
+                            sliver_type: if sliver_type.is_primary() {
+                                "primary"
+                            } else {
+                                "secondary"
+                            },
+                            fetched_count: fetched_slivers.len(),
+                            fetched_bytes,
+                            valid_count,
+                            invalid_count,
+                            retired_count,
+                            fetch_us,
+                            verify_us,
+                            persist_us,
+                        },
+                    );
+                }
 
                 walrus_utils::with_label!(
                     node.metrics.sync_shard_sync_sliver_total,
@@ -892,6 +936,24 @@ impl ShardStorage {
                 &self.pending_recover_slivers,
                 [((sliver_type, blob_id), ())],
             )?;
+            recovery_trace::emit(
+                None,
+                Some(epoch),
+                Some(blob_id.to_string()),
+                Some(self.id.0),
+                RecoveryTraceEvent::ShardMissingEnqueued {
+                    sliver_type: if sliver_type.is_primary() {
+                        "primary"
+                    } else {
+                        "secondary"
+                    },
+                    reason: if directly_recover_shard {
+                        "direct_recover"
+                    } else {
+                        "trailing_missing"
+                    },
+                },
+            );
             next_blob_info = blob_info_iter.next().transpose()?;
         }
         batch.write()?;
@@ -989,6 +1051,20 @@ impl ShardStorage {
                     &self.pending_recover_slivers,
                     [((sliver_type, *blob_id), ())],
                 )?;
+                recovery_trace::emit(
+                    None,
+                    Some(epoch),
+                    Some(blob_id.to_string()),
+                    Some(self.id.0),
+                    RecoveryTraceEvent::ShardMissingEnqueued {
+                        sliver_type: if sliver_type.is_primary() {
+                            "primary"
+                        } else {
+                            "secondary"
+                        },
+                        reason: "invalid_sliver",
+                    },
+                );
                 next_blob_info = self.check_and_record_missing_blobs(
                     blob_info_iter,
                     next_blob_info,
@@ -1205,6 +1281,20 @@ impl ShardStorage {
                 &self.pending_recover_slivers,
                 [((sliver_type, next_blob_id), ())],
             )?;
+            recovery_trace::emit(
+                None,
+                None,
+                Some(next_blob_id.to_string()),
+                Some(self.id.0),
+                RecoveryTraceEvent::ShardMissingEnqueued {
+                    sliver_type: if sliver_type.is_primary() {
+                        "primary"
+                    } else {
+                        "secondary"
+                    },
+                    reason: "missing_in_transfer",
+                },
+            );
 
             next_blob_info = blob_info_iter.next().transpose()?;
             if let Some((blob_id, _)) = next_blob_info {
@@ -1428,7 +1518,24 @@ impl ShardStorage {
             return Ok(());
         };
 
+        let sliver_type_label = if sliver_type.is_primary() {
+            "primary"
+        } else {
+            "secondary"
+        };
+        let node_id_str = node.protocol_key_pair.as_ref().public().to_string();
+        recovery_trace::emit(
+            Some(node_id_str.as_str()),
+            Some(certified_epoch),
+            Some(blob_id.to_string()),
+            Some(self.id.0),
+            RecoveryTraceEvent::ShardMissingRecoverStart {
+                sliver_type: sliver_type_label,
+            },
+        );
+
         // Get the metadata for the blob. If metadata is not found, it will be recovered.
+        let meta_start = Instant::now();
         let metadata = {
             let result = node
                 .blob_retirement_notifier
@@ -1445,6 +1552,16 @@ impl ShardStorage {
                 }
             }
         };
+        recovery_trace::emit(
+            Some(node_id_str.as_str()),
+            Some(certified_epoch),
+            Some(blob_id.to_string()),
+            Some(self.id.0),
+            RecoveryTraceEvent::ShardMissingMetadataReady {
+                sliver_type: sliver_type_label,
+                duration_us: meta_start.elapsed().as_micros() as u64,
+            },
+        );
 
         let sliver_id = self
             .id
@@ -1458,6 +1575,7 @@ impl ShardStorage {
         .inc();
 
         // Recover the blob sliver.
+        let recover_start = Instant::now();
         let execution_result = node
             .blob_retirement_notifier
             .execute_with_retirement_check(&node, blob_id, || {
@@ -1469,21 +1587,38 @@ impl ShardStorage {
                 )
             })
             .await?;
+        let recover_us = recover_start.elapsed().as_micros() as u64;
 
         match execution_result {
             ExecutionResultWithRetirementCheck::Executed(result) => {
-                match result {
+                let (put_us, outcome) = match result {
                     Ok(sliver) => {
+                        let put_start = Instant::now();
                         self.handle_successful_recovery(&node, sliver_type, blob_id, sliver)
                             .await?;
+                        (put_start.elapsed().as_micros() as u64, "ok")
                     }
                     Err(inconsistency_proof) => {
                         self.handle_inconsistency(&node, sliver_type, blob_id, inconsistency_proof)
                             .await;
+                        (0, "inconsistent")
                     }
-                }
+                };
                 self.pending_recover_slivers
                     .remove(&(sliver_type, blob_id))?;
+                recovery_trace::emit(
+                    Some(node_id_str.as_str()),
+                    Some(certified_epoch),
+                    Some(blob_id.to_string()),
+                    Some(self.id.0),
+                    RecoveryTraceEvent::ShardMissingRecoverDone {
+                        sliver_type: sliver_type_label,
+                        pair_index: sliver_id.0,
+                        recover_us,
+                        put_us,
+                        outcome,
+                    },
+                );
             }
             ExecutionResultWithRetirementCheck::BlobRetired => {
                 self.skip_recover_blob(blob_id, sliver_type, &node, "blob_retired")?;
@@ -1576,6 +1711,16 @@ impl ShardStorage {
         status: ShardStatus,
     ) -> Result<(), TypedStoreError> {
         self.shard_status.write().await.update_status(status)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn delete_sliver_pair_for_test(
+        &self,
+        blob_id: &BlobId,
+    ) -> Result<(), TypedStoreError> {
+        let mut batch = self.pending_recover_slivers.batch();
+        self.delete_sliver_pair(&mut batch, blob_id)?;
+        batch.write()
     }
 
     #[cfg(test)]

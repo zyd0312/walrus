@@ -47,7 +47,7 @@ use walrus_core::{
     inconsistency::{InconsistencyProof, SliverOrInconsistencyProof},
     merkle::MerkleProof,
     messages::{CertificateError, InvalidBlobCertificate, InvalidBlobIdAttestation},
-    metadata::VerifiedBlobMetadataWithId,
+    metadata::{BlobMetadataApi as _, VerifiedBlobMetadataWithId},
 };
 use walrus_sdk::active_committees::CommitteeTracker;
 use walrus_storage_node_client::RecoverySymbolsFilter;
@@ -58,7 +58,10 @@ use super::{
     committee_service::NodeCommitteeServiceInner,
     node_service::{NodeService, NodeServiceError, Request, Response},
 };
-use crate::node::metrics::CommitteeServiceMetricSet;
+use crate::node::{
+    metrics::CommitteeServiceMetricSet,
+    recovery_trace::{self, RecoveryTraceEvent},
+};
 
 pub(super) struct GetAndVerifyMetadata<'a, T> {
     blob_id: BlobId,
@@ -330,6 +333,27 @@ where
             self.target_sliver_type,
         );
 
+        recovery_trace::emit(
+            None,
+            Some(self.epoch_certified),
+            Some(self.metadata.blob_id().to_string()),
+            None,
+            RecoveryTraceEvent::RecoverSliverStart {
+                target_type: if self.target_sliver_type.is_primary() {
+                    "primary"
+                } else {
+                    "secondary"
+                },
+                target_index: self.target_index.get(),
+                n_symbols_required,
+                n_symbols_to_request,
+                additional_symbols: self
+                    .shared
+                    .config
+                    .experimental_sliver_recovery_additional_symbols,
+            },
+        );
+
         loop {
             let weak_committee = {
                 let committee_tracker = committee_listener.borrow_and_update();
@@ -376,6 +400,23 @@ where
                             self.stats.metrics.recovery_future_backoff_total.inc();
                             self.stats.total_backoffs += 1;
 
+                            recovery_trace::emit(
+                                None,
+                                Some(self.epoch_certified),
+                                Some(self.metadata.blob_id().to_string()),
+                                None,
+                                RecoveryTraceEvent::RecoveryBackoff {
+                                    target_type: if self.target_sliver_type.is_primary() {
+                                        "primary"
+                                    } else {
+                                        "secondary"
+                                    },
+                                    target_index: self.target_index.get(),
+                                    remaining_count: n_symbols_remaining,
+                                    backoff_num: self.stats.total_backoffs as u64,
+                                },
+                            );
+
                             wait_before_next_attempts(&mut self.backoff, &self.shared.rng).await;
                         }
                     }
@@ -413,12 +454,60 @@ where
         &mut self,
         tracker: SymbolTracker,
     ) -> Option<Result<Sliver, InconsistencyProofEnum>> {
+        let n_symbols_required = tracker.symbols_required_to_decode_count;
+        let collected_count = tracker.collected.len();
+        let collected_orig_count = tracker
+            .collected
+            .keys()
+            .filter(|idx| usize::from(idx.get()) < n_symbols_required)
+            .count();
+
+        let taken: Vec<(SliverIndex, GeneralRecoverySymbol)> = tracker
+            .collected
+            .into_iter()
+            .take(n_symbols_required)
+            .collect();
+        let selected_orig_count = taken
+            .iter()
+            .filter(|(idx, _)| usize::from(idx.get()) < n_symbols_required)
+            .count();
+
         if self.target_sliver_type == SliverType::Primary {
-            self.decode_sliver_by_axis::<Primary, _>(tracker.into_symbols())
-                .await
+            let selected: Vec<RecoverySymbolData<Primary, MerkleProof>> = taken
+                .into_iter()
+                .map(|(_, symbol)| {
+                    let Ok(symbol) = RecoverySymbol::from(symbol).try_into() else {
+                        panic!("symbols must be checked against filter in API call")
+                    };
+                    symbol
+                })
+                .collect();
+            self.decode_sliver_by_axis::<Primary>(
+                selected,
+                n_symbols_required,
+                collected_count,
+                collected_orig_count,
+                selected_orig_count,
+            )
+            .await
         } else {
-            self.decode_sliver_by_axis::<Secondary, _>(tracker.into_symbols())
-                .await
+            let selected: Vec<RecoverySymbolData<Secondary, MerkleProof>> = taken
+                .into_iter()
+                .map(|(_, symbol)| {
+                    let Ok(symbol) = RecoverySymbol::from(symbol).try_into() else {
+                        panic!("symbols must be checked against filter in API call")
+                    };
+                    symbol
+                })
+                .collect();
+            self.decode_sliver_by_axis::<Secondary>(
+                selected,
+                n_symbols_required,
+                collected_count,
+                collected_orig_count,
+                selected_orig_count,
+            )
+            .await
         }
     }
 
@@ -433,13 +522,16 @@ where
     /// decoding fails for other reasons.
     ///
     /// Returns an inconsistency proof if the sliver turns out to be inconsistent.
-    async fn decode_sliver_by_axis<A, I>(
+    async fn decode_sliver_by_axis<A>(
         &self,
-        verified_recovery_symbols: I,
+        verified_recovery_symbols: Vec<RecoverySymbolData<A, MerkleProof>>,
+        n_symbols_required: usize,
+        collected_count: usize,
+        collected_orig_count: usize,
+        selected_orig_count: usize,
     ) -> Option<Result<Sliver, InconsistencyProofEnum>>
     where
         A: EncodingAxis,
-        I: IntoIterator<Item = RecoverySymbolData<A, MerkleProof>> + Send + 'static,
         SliverData<A>: Into<Sliver>,
         InconsistencyProof<A, MerkleProof>: Into<InconsistencyProofEnum>,
     {
@@ -447,16 +539,99 @@ where
         let index = self.target_index;
         let metadata = self.metadata.clone();
         let encoding_config = self.shared.encoding_config.clone();
-        let result = tokio::task::spawn_blocking(move || {
-            SliverData::<A>::recover_sliver_or_generate_inconsistency_proof(
-                verified_recovery_symbols,
-                index,
-                metadata.metadata(),
-                &encoding_config,
-            )
-        })
-        .await
-        .expect("sliver recovery must not panic");
+        let selected_count = verified_recovery_symbols.len();
+        let epoch_certified = self.epoch_certified;
+        let target_type_label = if A::IS_PRIMARY { "primary" } else { "secondary" };
+
+        let (result, t_decode_us, t_verify_root_us, t_inconsistency_proof_us) =
+            tokio::task::spawn_blocking(move || {
+                let meta = metadata.metadata();
+                let symbol_size = match meta.symbol_size(&encoding_config) {
+                    Ok(s) => s,
+                    Err(e) => return (Err(SliverRecoveryOrVerificationError::from(e)), 0, 0, 0),
+                };
+                let config_enum = encoding_config.get_for_type(meta.encoding_type());
+
+                let t_dec = std::time::Instant::now();
+                let decoded = SliverData::<A>::recover_sliver_without_verification(
+                    verified_recovery_symbols.clone(),
+                    index,
+                    symbol_size,
+                    config_enum,
+                );
+                let t_decode_us = t_dec.elapsed().as_micros() as u64;
+
+                let sliver = match decoded {
+                    Ok(s) => s,
+                    Err(_) => {
+                        return (
+                            Err(SliverRecoveryOrVerificationError::RecoveryError(
+                                encoding::SliverRecoveryError::DecodingFailure,
+                            )),
+                            t_decode_us,
+                            0,
+                            0,
+                        );
+                    }
+                };
+
+                let t_ver = std::time::Instant::now();
+                let verify_res = sliver.verify(&encoding_config, meta);
+                let t_verify_root_us = t_ver.elapsed().as_micros() as u64;
+
+                match verify_res {
+                    Ok(()) => (
+                        Ok(SliverOrInconsistencyProof::<A, MerkleProof>::Sliver(sliver)),
+                        t_decode_us,
+                        t_verify_root_us,
+                        0,
+                    ),
+                    Err(SliverVerificationError::MerkleRootMismatch) => {
+                        let t_inc = std::time::Instant::now();
+                        let proof = InconsistencyProof::new(index, verified_recovery_symbols);
+                        let t_inc_us = t_inc.elapsed().as_micros() as u64;
+                        (
+                            Ok(SliverOrInconsistencyProof::<A, MerkleProof>::InconsistencyProof(
+                                proof,
+                            )),
+                            t_decode_us,
+                            t_verify_root_us,
+                            t_inc_us,
+                        )
+                    }
+                    Err(e) => (Err(e.into()), t_decode_us, t_verify_root_us, 0),
+                }
+            })
+            .await
+            .expect("sliver recovery must not panic");
+
+        let outcome = match &result {
+            Ok(SliverOrInconsistencyProof::Sliver(_)) => "ok",
+            Ok(SliverOrInconsistencyProof::InconsistencyProof(_)) => "inconsistent",
+            Err(SliverRecoveryOrVerificationError::RecoveryError(_)) => "decode_failure",
+            Err(SliverRecoveryOrVerificationError::VerificationError(_)) => "verification_error",
+        };
+        recovery_trace::emit(
+            None,
+            Some(epoch_certified),
+            Some(self.metadata.blob_id().to_string()),
+            None,
+            RecoveryTraceEvent::SliverDecodeComplete {
+                target_type: target_type_label,
+                target_index: index.get(),
+                n_symbols_required,
+                collected_count,
+                collected_orig_count,
+                selected_count,
+                selected_orig_count,
+                had_all_orig_available: collected_orig_count >= n_symbols_required,
+                used_all_orig: selected_orig_count >= n_symbols_required,
+                t_decode_us,
+                t_verify_root_us,
+                t_inconsistency_proof_us,
+                outcome,
+            },
+        );
         tracing::debug!("completing decoding, parsing result");
 
         match result {
@@ -499,7 +674,9 @@ struct CollectRecoverySymbols<'a, T> {
     committee: Weak<Committee>,
     shared: &'a NodeCommitteeServiceInner<T>,
     upcoming_nodes: RemainingShards,
-    pending_requests: FuturesUnordered<BoxFuture<'a, (usize, Option<Vec<GeneralRecoverySymbol>>)>>,
+    pending_requests: FuturesUnordered<
+        BoxFuture<'a, (usize, usize, u64, &'static str, Option<Vec<GeneralRecoverySymbol>>)>,
+    >,
     stats: &'a mut RecoverSliverStats,
 }
 
@@ -537,8 +714,49 @@ impl<'a, T: NodeService> CollectRecoverySymbols<'a, T> {
     async fn run(mut self) -> Result<usize, usize> {
         self.refill_pending_requests();
 
-        while let Some((symbol_count, maybe_symbols)) = self.pending_requests.next().await {
+        while let Some((node_index, symbol_count, elapsed_us, status, maybe_symbols)) =
+            self.pending_requests.next().await
+        {
             self.tracker.decrease_pending(symbol_count);
+
+            if recovery_trace::is_enabled() {
+                let (returned_count, returned_symbol_ids_order, returned_bytes_est) =
+                    match &maybe_symbols {
+                        Some(syms) => (
+                            syms.len(),
+                            syms.iter().map(|s| s.id().to_string()).collect(),
+                            syms.iter()
+                                .map(|s| bcs::serialized_size(s).unwrap_or(0))
+                                .sum(),
+                        ),
+                        None => (0, Vec::new(), 0),
+                    };
+                recovery_trace::emit(
+                    None,
+                    None,
+                    Some(self.blob_id().to_string()),
+                    None,
+                    RecoveryTraceEvent::SymbolRequestComplete {
+                        target_type: if self.target_sliver_type().is_primary() {
+                            "primary"
+                        } else {
+                            "secondary"
+                        },
+                        target_index: self.target_index().get(),
+                        node_index,
+                        requested_count: symbol_count,
+                        returned_count,
+                        status,
+                        rpc_fetch_us: 0,
+                        verify_symbols_us: 0,
+                        elapsed_us,
+                        failed_verify_count: 0,
+                        returned_symbol_ids_order,
+                        returned_bytes_est,
+                        in_flight_symbols_after: self.tracker.symbols_in_progress_count,
+                    },
+                );
+            }
 
             if let Some(symbols) = maybe_symbols {
                 self.tracker.extend_collected(symbols);
@@ -549,6 +767,26 @@ impl<'a, T: NodeService> CollectRecoverySymbols<'a, T> {
 
             // If we have collected enough symbols to decode the sliver, we can stop.
             if self.tracker.is_done() {
+                let cancelled_request_count = self.pending_requests.len();
+                let cancelled_in_flight_symbols = self.tracker.symbols_in_progress_count;
+                if cancelled_request_count > 0 || cancelled_in_flight_symbols > 0 {
+                    recovery_trace::emit(
+                        None,
+                        None,
+                        Some(self.blob_id().to_string()),
+                        None,
+                        RecoveryTraceEvent::SymbolRequestsCancelled {
+                            target_type: if self.target_sliver_type().is_primary() {
+                                "primary"
+                            } else {
+                                "secondary"
+                            },
+                            target_index: self.target_index().get(),
+                            cancelled_request_count,
+                            cancelled_in_flight_symbols,
+                        },
+                    );
+                }
                 break;
             }
 
@@ -631,16 +869,53 @@ impl<'a, T: NodeService> CollectRecoverySymbols<'a, T> {
                 target_type: self.target_sliver_type(),
             };
 
+            let req_start = std::time::Instant::now();
+            let node_pk_short = node_info.public_key.to_string();
+            let shard_ids_u16: Vec<u16> = shard_ids.iter().map(|s| s.0).collect();
+
             let request = time::timeout(
                 self.shared.config.sliver_request_timeout,
                 client.oneshot(request).map_ok(|symbol| symbol.into_value()),
             )
-            .map(log_and_discard_timeout_or_error)
-            .map(move |symbol| (symbols_count, symbol))
+            .map(move |res| {
+                let elapsed_us = req_start.elapsed().as_micros() as u64;
+                let status = match &res {
+                    Ok(Ok(_)) => "ok",
+                    Ok(Err(_)) => "error",
+                    Err(_) => "timeout",
+                };
+                (
+                    node_index,
+                    symbols_count,
+                    elapsed_us,
+                    status,
+                    log_and_discard_timeout_or_error(res),
+                )
+            })
             .boxed();
 
             self.pending_requests.push(request);
             self.tracker.increase_pending(symbols_count);
+
+            recovery_trace::emit(
+                None,
+                None,
+                Some(self.blob_id().to_string()),
+                None,
+                RecoveryTraceEvent::SymbolRequestSent {
+                    target_type: if self.target_sliver_type().is_primary() {
+                        "primary"
+                    } else {
+                        "secondary"
+                    },
+                    target_index: self.target_index().get(),
+                    node_index,
+                    node_pk_short,
+                    shard_ids: shard_ids_u16,
+                    requested_count: symbols_count,
+                    in_flight_symbols: self.tracker.symbols_in_progress_count,
+                },
+            );
 
             new_request_count += 1;
         }
@@ -802,6 +1077,7 @@ impl SymbolTracker {
     // Inconsistency proofs have not yet been updated, so for now, simply use only recovery symbols
     // of a single type. This is ensured by the filter argument when requesting symbols as well as
     // in the client when receiving the results.
+    #[allow(dead_code)]
     fn into_symbols<A: EncodingAxis>(
         self,
     ) -> impl Iterator<Item = RecoverySymbolData<A, MerkleProof>>

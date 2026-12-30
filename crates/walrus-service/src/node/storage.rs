@@ -88,7 +88,7 @@ pub(crate) use blob_info_snapshot_publication::SnapshotPublication;
 use blob_info_snapshot_publication::SnapshotPublicationTable;
 
 mod shard;
-mod sliver_store;
+pub(super) mod sliver_store;
 
 pub(crate) use shard::{ShardStatus, ShardStorage};
 use sliver_store::SliverStore;
@@ -850,6 +850,20 @@ impl Storage {
     ) -> Result<(), TypedStoreError> {
         self.put_metadata(metadata.blob_id(), metadata.metadata())
             .await
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_certified_blob_info_for_test(
+        &self,
+        blob_id: &BlobId,
+        blob_info: &blob_info::BlobInfo,
+    ) -> Result<(), TypedStoreError> {
+        self.blob_info.insert(blob_id, blob_info)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn delete_metadata_for_test(&self, blob_id: &BlobId) -> Result<(), TypedStoreError> {
+        self.metadata.remove(blob_id)
     }
 
     // Important: This must *not* be called for a blob that is not tracked in the blob-info table.

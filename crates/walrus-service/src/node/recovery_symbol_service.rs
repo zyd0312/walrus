@@ -40,7 +40,10 @@ use walrus_core::{
 };
 use walrus_utils::metrics::Registry;
 
-use super::thread_pool::{self, BoundedThreadPool};
+use super::{
+    recovery_trace::{self, RecoveryTraceEvent},
+    thread_pool::{self, BoundedThreadPool},
+};
 use crate::utils;
 
 walrus_utils::metrics::define_metric_set! {
@@ -107,6 +110,7 @@ pub(crate) struct RecoverySymbolService {
     thread_pool: BoundedThreadPool,
     encoding_config: Arc<EncodingConfig>,
     metrics: RecoverySymbolCacheMetrics,
+    helper_node_id: Option<String>,
 }
 
 impl RecoverySymbolService {
@@ -126,7 +130,14 @@ impl RecoverySymbolService {
             thread_pool,
             encoding_config,
             metrics: RecoverySymbolCacheMetrics::new(registry),
+            helper_node_id: None,
         }
+    }
+
+    /// Attaches an optional node identifier used for recovery trace attribution.
+    pub(crate) fn with_helper_node_id(mut self, node_id: String) -> Self {
+        self.helper_node_id = Some(node_id);
+        self
     }
 
     fn proof_from_cache_or_build<F>(
@@ -134,34 +145,70 @@ impl RecoverySymbolService {
         cache_key: CacheKey,
         target_index: usize,
         recovery_symbols: F,
-    ) -> Result<walrus_core::merkle::MerkleProof<Blake2b256>, RecoverySymbolError>
+    ) -> Result<
+        (
+            walrus_core::merkle::MerkleProof<Blake2b256>,
+            &'static str,
+            u8,
+            u64,
+            u64,
+            u64,
+        ),
+        RecoverySymbolError,
+    >
     where
-        F: FnOnce() -> Result<Symbols, RecoverySymbolError>,
+        F: FnOnce() -> Result<(Symbols, u64), RecoverySymbolError>,
     {
         if let Some(tree) = self.cache.get(&cache_key) {
-            return Ok(tree
+            let t_extract = std::time::Instant::now();
+            let proof = tree
                 .get_proof(target_index)
-                .expect("bound already checked above"));
+                .expect("bound already checked above");
+            let proof_extract_us = t_extract.elapsed().as_micros() as u64;
+            return Ok((proof, "fast_get", 0, 0, 0, proof_extract_us));
         }
 
+        let mut built_here = false;
+        let mut encode_us = 0u64;
+        let mut merkle_build_us = 0u64;
         let tree = self
             .cache
             .try_get_with::<_, RecoverySymbolError>(cache_key.clone(), || {
+                built_here = true;
                 self.metrics.cache_miss_total.inc();
-                let tree = MerkleTree::<Blake2b256>::build(recovery_symbols()?.to_symbols());
+                let (symbols, enc_us) = recovery_symbols()?;
+                encode_us = enc_us;
+                let t_mrk = std::time::Instant::now();
+                let tree = MerkleTree::<Blake2b256>::build(symbols.to_symbols());
+                merkle_build_us = t_mrk.elapsed().as_micros() as u64;
                 Ok(Arc::new(tree))
             })
             .map_err(Arc::unwrap_or_clone)?;
 
-        Ok(tree
+        let t_extract = std::time::Instant::now();
+        let proof = tree
             .get_proof(target_index)
-            .expect("bound already checked above"))
+            .expect("bound already checked above");
+        let proof_extract_us = t_extract.elapsed().as_micros() as u64;
+        let cache_state = if built_here { "miss" } else { "coalesced_hit" };
+        let merkle_build_calls = u8::from(built_here);
+        Ok((
+            proof,
+            cache_state,
+            merkle_build_calls,
+            encode_us,
+            merkle_build_us,
+            proof_extract_us,
+        ))
     }
 
     fn handle_request_and_cache(
         &self,
         req: RecoverySymbolRequest,
+        arrival_ts_us: u64,
     ) -> Result<GeneralRecoverySymbol, RecoverySymbolError> {
+        let exec_start_ts_us = recovery_trace::now_us();
+        let exec_start = std::time::Instant::now();
         let config = self.encoding_config.get_for_type(req.encoding_type);
 
         let cache_key = CacheKey {
@@ -177,67 +224,152 @@ impl RecoverySymbolService {
                 SharedSliverData::<Primary>::new(req.source_sliver),
                 req.target_pair_index,
                 &config,
+                arrival_ts_us,
+                exec_start_ts_us,
+                exec_start,
             ),
             Axis::Secondary => self.get_recovery_symbol(
                 cache_key.clone(),
                 SharedSliverData::<Secondary>::new(req.source_sliver),
                 req.target_pair_index,
                 &config,
+                arrival_ts_us,
+                exec_start_ts_us,
+                exec_start,
             ),
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn get_recovery_symbol<T: EncodingAxis>(
         &self,
         cache_key: CacheKey,
         sliver: SharedSliverData<T>,
         target_pair_index: SliverPairIndex,
         config: &EncodingConfigEnum,
+        arrival_ts_us: u64,
+        exec_start_ts_us: u64,
+        exec_start: std::time::Instant,
     ) -> Result<GeneralRecoverySymbol, RecoverySymbolError>
     where
         DecodingSymbol<T::OrthogonalAxis>: Into<EitherDecodingSymbol>,
         SharedSliverData<T>: AsRef<SliverData<T>>,
     {
         let sliver_ref = sliver.as_ref();
+        let source_sliver_index = sliver_ref.index.get();
+        let blob_id = cache_key.blob_id;
         let target_sliver_index =
             target_pair_index.to_sliver_index::<T::OrthogonalAxis>(config.n_shards());
         let is_source_target = usize::from(target_sliver_index.get()) < sliver_ref.symbols.len();
 
-        if is_source_target {
+        let (
+            result,
+            symbol_bytes,
+            encode_calls,
+            merkle_build_calls,
+            cache_state,
+            encode_us,
+            merkle_build_us,
+            proof_extract_us,
+        ) = if is_source_target {
             let symbol_bytes = sliver_ref.symbols[target_sliver_index.as_usize()].to_vec();
+            let symbol_len = symbol_bytes.len();
             let sliver_index = sliver_ref.index;
             let decoding_symbol =
                 DecodingSymbol::<T::OrthogonalAxis>::new(sliver_index.get(), symbol_bytes);
 
-            let proof = self.proof_from_cache_or_build(
-                cache_key,
-                target_sliver_index.as_usize(),
-                move || sliver.as_ref().recovery_symbols(config),
-            )?;
+            let (proof, cache_state, merkle_build_calls, enc_us, mrk_us, extract_us) = self
+                .proof_from_cache_or_build(cache_key, target_sliver_index.as_usize(), move || {
+                    let t_enc = std::time::Instant::now();
+                    let rs = sliver.as_ref().recovery_symbols(config)?;
+                    Ok((rs, t_enc.elapsed().as_micros() as u64))
+                })?;
+            let encode_calls = merkle_build_calls;
 
-            Ok(GeneralRecoverySymbol::from_recovery_symbol(
+            let sym = GeneralRecoverySymbol::from_recovery_symbol(
                 decoding_symbol.with_proof(proof),
                 target_sliver_index,
-            ))
+            );
+            (
+                sym,
+                symbol_len,
+                encode_calls,
+                merkle_build_calls,
+                cache_state,
+                enc_us,
+                mrk_us,
+                extract_us,
+            )
         } else {
             // Compute recovery symbols to derive the decoding symbol, and pass them to the cache
             // on miss to build the proof merkle tree.
+            let t_enc = std::time::Instant::now();
             let recovery_symbols = sliver_ref.recovery_symbols(config)?;
+            let enc_us = t_enc.elapsed().as_micros() as u64;
             let decoding_symbol = recovery_symbols
                 .decoding_symbol_at(target_sliver_index.as_usize(), sliver_ref.index.into())
                 .expect("we have exactly `n_shards` symbols and the bound was checked");
+            let symbol_len = decoding_symbol.data.len();
 
-            let proof = self.proof_from_cache_or_build(
-                cache_key,
-                target_sliver_index.as_usize(),
-                move || Ok(recovery_symbols),
-            )?;
+            let (proof, cache_state, merkle_build_calls, _unused_enc, mrk_us, extract_us) = self
+                .proof_from_cache_or_build(cache_key, target_sliver_index.as_usize(), move || {
+                    Ok((recovery_symbols, enc_us))
+                })?;
 
-            Ok(GeneralRecoverySymbol::from_recovery_symbol(
+            let sym = GeneralRecoverySymbol::from_recovery_symbol(
                 decoding_symbol.with_proof(proof),
                 target_sliver_index,
-            ))
+            );
+            (
+                sym,
+                symbol_len,
+                1u8,
+                merkle_build_calls,
+                cache_state,
+                enc_us,
+                mrk_us,
+                extract_us,
+            )
+        };
+
+        if recovery_trace::is_enabled() {
+            let finish_ts_us = recovery_trace::now_us();
+            let exec_us = exec_start.elapsed().as_micros() as u64;
+            let queue_wait_us = exec_start_ts_us.saturating_sub(arrival_ts_us);
+            let proof_bytes = bcs::serialized_size(&result)
+                .unwrap_or(0)
+                .saturating_sub(symbol_bytes);
+            recovery_trace::emit(
+                self.helper_node_id.as_deref(),
+                None,
+                Some(blob_id.to_string()),
+                None,
+                RecoveryTraceEvent::HelperSymbolServed {
+                    source_axis: T::NAME,
+                    source_sliver_index,
+                    target_pair_index: target_pair_index.0,
+                    target_sliver_index: target_sliver_index.get(),
+                    is_source_target,
+                    receiver_id: None,
+                    arrival_ts_us,
+                    exec_start_ts_us,
+                    finish_ts_us,
+                    queue_wait_us,
+                    exec_us,
+                    encode_calls,
+                    merkle_build_calls,
+                    cache_state,
+                    encode_us,
+                    merkle_build_us,
+                    proof_extract_us,
+                    symbol_bytes,
+                    proof_bytes,
+                    status: "ok",
+                },
+            );
         }
+
+        Ok(result)
     }
 }
 
@@ -260,10 +392,11 @@ impl Service<RecoverySymbolRequest> for RecoverySymbolService {
     fn call(&mut self, req: RecoverySymbolRequest) -> Self::Future {
         let mut this = utils::clone_ready_service(self);
         let mut thread_pool = utils::clone_ready_service::<_, fn()>(&mut this.thread_pool);
+        let arrival_ts_us = recovery_trace::now_us();
 
         async move {
             thread_pool
-                .call(move || this.handle_request_and_cache(req))
+                .call(move || this.handle_request_and_cache(req, arrival_ts_us))
                 .map(thread_pool::unwrap_or_resume_panic)
                 .await
         }

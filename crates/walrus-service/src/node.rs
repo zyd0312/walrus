@@ -230,6 +230,9 @@ mod node_recovery;
 mod pending_metadata_cache;
 mod pending_sliver_cache;
 mod recovery_symbol_service;
+pub(crate) mod recovery_trace;
+#[cfg(all(test, feature = "test-utils"))]
+mod phase2a1_bench;
 mod shard_sync;
 mod start_epoch_change_finisher;
 mod storage;
@@ -868,6 +871,15 @@ impl StorageNode {
                 encoding_config.clone(),
                 recovery_pool,
                 registry,
+            )
+            .with_helper_node_id(
+                config
+                    .protocol_key_pair
+                    .get()
+                    .expect("protocol key pair must already be loaded")
+                    .as_ref()
+                    .public()
+                    .to_string(),
             ),
             thread_pool,
             encoding_config,

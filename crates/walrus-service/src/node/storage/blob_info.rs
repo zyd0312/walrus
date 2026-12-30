@@ -1825,7 +1825,7 @@ impl From<&BlobEvent> for BlobInfoMergeOperand {
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq, Clone, Copy)]
 #[repr(u8)]
 #[cfg(test)]
-pub(super) enum BlobCertificationStatus {
+pub(crate) enum BlobCertificationStatus {
     Registered,
     Certified,
     Invalid,
@@ -1867,7 +1867,7 @@ pub(crate) enum BlobInfo {
 impl BlobInfo {
     /// Creates a new (permanent) blob for testing purposes.
     #[cfg(test)]
-    pub(super) fn new_for_testing(
+    pub(crate) fn new_for_testing(
         end_epoch: Epoch,
         status: BlobCertificationStatus,
         current_status_event: EventID,
